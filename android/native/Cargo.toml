@@ -1,0 +1,41 @@
+# The bridge the Android app loads: bettersearch-core (unchanged) behind a
+# handful of JNI calls that speak JSON. Its own workspace, so the desktop
+# build and CI never compile it.
+[workspace]
+
+[package]
+name = "bettersearch-jni"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bettersearch-core = { path = "../../crates/core" }
+jni = "0.21"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+argon2 = "0.5.3"
+chacha20poly1305 = "0.10.1"
+zeroize = "1.9.1"
+
+# reqwest checks certificates with rustls-platform-verifier, which on Android
+# asks the system's trust store through a small Java part. It has to be told
+# where the app is once, at start-up; this is the same crate reqwest uses.
+[target.'cfg(target_os = "android")'.dependencies]
+rustls-platform-verifier = "0.7.1"
+jni22 = { package = "jni", version = "0.22.4", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
