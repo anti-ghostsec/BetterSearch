@@ -2184,8 +2184,8 @@ impl App {
 					}
 					acc += ms;
 				}
-				let room = ui.available_size() - Vec2::new(0.0, 28.0);
 				let tex = frames[shown].0.clone();
+				let room = room_for(ui, tex.size_vec2(), 28.0);
 				pic = Some(show(ui, &tex, room));
 				ui.horizontal(|ui| {
 					if ui.button(if paused.is_some() { "▶" } else { "⏸" }).on_hover_text("Play or pause (Space)").clicked() {
@@ -2217,10 +2217,13 @@ impl App {
 						None => *tex = Some(ctx.load_texture("video", img, egui::TextureOptions::LINEAR)),
 					}
 				}
-				let room = ui.available_size() - Vec2::new(0.0, 32.0);
 				match tex {
-					Some(t) => pic = Some(show(ui, t, room)),
+					Some(t) => {
+						let room = room_for(ui, t.size_vec2(), 32.0);
+						pic = Some(show(ui, t, room));
+					}
 					None => {
+						let room = room_for(ui, Vec2::new(16.0, 9.0), 32.0);
 						ui.allocate_ui(room, |ui| ui.centered_and_justified(|ui| ui.spinner()));
 					}
 				}
@@ -2228,34 +2231,39 @@ impl App {
 					if ui.button(if video.paused { "▶" } else { "⏸" }).on_hover_text("Play or pause (Space)").clicked() {
 						actions.push(Action::TogglePlay);
 					}
-					let mut at = video.position();
-					if video.duration > 0.0 {
-						ui.spacing_mut().slider_width = (ui.available_width() - 300.0).max(120.0);
-						let r = ui
-							.add_enabled(video.loaded(), egui::Slider::new(&mut at, 0.0..=video.duration).show_value(false))
-							.on_disabled_hover_text("Still downloading: seeking works once it's all here");
-						if r.drag_stopped() || (r.changed() && !r.dragged()) {
-							actions.push(Action::Seek(at));
+					// Laid out from the right, the seek bar last, so it takes only what the
+					// others leave. Sized from the panel's width instead, a row too wide for
+					// the side panel widened it, which widened the bar, until it filled the window.
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						if video.has_audio {
+							// The level shows as it's dragged; ffmpeg takes it when let go.
+							ui.spacing_mut().slider_width = 90.0;
+							let r = ui.add(egui::Slider::new(&mut video.volume, 0.0..=1.0).show_value(false));
+							let r = r.on_hover_text(format!("Volume {:.0}%", video.volume * 100.0));
+							if r.drag_stopped() || (r.changed() && !r.dragged()) {
+								actions.push(Action::SetVolume(video.volume));
+							}
+							if ui.button(if video.muted { "🔇" } else { "🔊" }).on_hover_text("Sound on or off (M)").clicked() {
+								actions.push(Action::ToggleMute);
+							}
+						} else {
+							ui.label(RichText::new("no sound").weak());
 						}
-					}
-					ui.label(format!("{} / {}", media::clock(video.position()), media::clock(video.duration)));
-					if !video.loaded() {
-						ui.label(RichText::new("downloading…").weak());
-					}
-					if video.has_audio {
-						if ui.button(if video.muted { "🔇" } else { "🔊" }).on_hover_text("Sound on or off (M)").clicked() {
-							actions.push(Action::ToggleMute);
+						if !video.loaded() {
+							ui.label(RichText::new("downloading…").weak());
 						}
-						// The level shows as it's dragged; ffmpeg takes it when let go.
-						ui.spacing_mut().slider_width = 90.0;
-						let r = ui.add(egui::Slider::new(&mut video.volume, 0.0..=1.0).show_value(false));
-						let r = r.on_hover_text(format!("Volume {:.0}%", video.volume * 100.0));
-						if r.drag_stopped() || (r.changed() && !r.dragged()) {
-							actions.push(Action::SetVolume(video.volume));
+						ui.label(format!("{} / {}", media::clock(video.position()), media::clock(video.duration)));
+						let mut at = video.position();
+						if video.duration > 0.0 {
+							ui.spacing_mut().slider_width = (ui.available_width() - ui.spacing().item_spacing.x).max(40.0);
+							let r = ui
+								.add_enabled(video.loaded(), egui::Slider::new(&mut at, 0.0..=video.duration).show_value(false))
+								.on_disabled_hover_text("Still downloading: seeking works once it's all here");
+							if r.drag_stopped() || (r.changed() && !r.dragged()) {
+								actions.push(Action::Seek(at));
+							}
 						}
-					} else {
-						ui.label(RichText::new("no sound").weak());
-					}
+					});
 				});
 				// No timer: each new frame asks for the repaint that shows it, so
 				// the window redraws at the video's own rate.
@@ -2868,6 +2876,18 @@ fn toggle(set: &mut BTreeSet<String>, name: &str, on: bool) {
 
 /// A tag in the post panel: click to add it to the search (again to take it
 /// out), − to leave it out; ✓ and ⊘ show what the search does with it now.
+/// The space a playing picture gets: what's left above its controls. In the
+/// side panel, which scrolls and so has no height of its own, the height that
+/// fits the panel's width.
+fn room_for(ui: &egui::Ui, size: Vec2, controls: f32) -> Vec2 {
+	let room = ui.available_size();
+	if room.y.is_finite() {
+		room - Vec2::new(0.0, controls)
+	} else {
+		Vec2::new(room.x, size.y * room.x / size.x.max(1.0))
+	}
+}
+
 fn tag_button(ui: &mut egui::Ui, name: &str, color: Color32, query: &str, actions: &mut Vec<Action>) {
 	let state = tags_panel::search_tags(query).into_iter().find(|(n, _)| n == name).map(|(_, on)| on);
 	let text = match state {
@@ -2978,7 +2998,7 @@ impl App {
 			});
 		}
 		if self.selected.is_some() {
-			egui::Panel::right("detail").resizable(true).default_size(380.0).min_size(260.0).show(ui, |ui| self.detail(ui, &mut actions));
+			egui::Panel::right("detail").resizable(true).default_size(380.0).min_size(260.0).max_size((ui.available_width() * 0.7).max(260.0)).show(ui, |ui| self.detail(ui, &mut actions));
 		}
 		egui::CentralPanel::default().show(ui, |ui| self.grid(ui, &mut actions));
 		}
