@@ -19,6 +19,11 @@ Settings; e621 asks every app to say who runs it.
 All of those are off until ticked in the site menu, and every one can be mixed
 with the others.
 
+Since late 2026 e621 and e926 answer searches with one flat tag list, without
+categories. A post's categories (artist, character, species…) are looked up
+when it's needed (Find similar, or a post opened on Android), one request for
+its tags, and kept for the rest of the run.
+
 Danbooru sits behind Cloudflare and throttles: a challenge or a 429 gets up to
 three tries, waiting whatever `Retry-After` asks. A page that comes back with no
 addresses at all is retried once after a pause, since that is usually a cut-back

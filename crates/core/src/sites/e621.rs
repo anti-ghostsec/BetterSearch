@@ -28,6 +28,10 @@ pub struct E621 {
 	profiles: std::sync::Mutex<HashMap<String, Profile>>,
 	/// e926 has Safe posts only.
 	only: Option<&'static [Rating]>,
+	/// Each tag's category (artist, species, …), as far as it's been asked.
+	/// Since late 2026 posts come with one flat tag list, so the categories
+	/// are looked up and kept here.
+	kinds: std::sync::Mutex<HashMap<String, u8>>,
 }
 
 impl E621 {
@@ -60,6 +64,7 @@ impl E621 {
 			total: OnceLock::new(),
 			profiles: std::sync::Mutex::new(HashMap::new()),
 			only: None,
+			kinds: std::sync::Mutex::new(HashMap::new()),
 		})
 	}
 
@@ -161,36 +166,88 @@ impl E621 {
 	}
 
 	fn to_post(&self, p: RawPost) -> Post {
-		let mut categories = BTreeMap::new();
-		let mut tags = Vec::new();
-		for (cat, list) in p.tags {
-			if list.is_empty() {
-				continue;
+		let (categories, mut tags) = match p.tags {
+			RawTags::ByCategory(by) => {
+				let mut categories = BTreeMap::new();
+				let mut tags = Vec::new();
+				for (cat, list) in by {
+					if list.is_empty() {
+						continue;
+					}
+					tags.extend(list.iter().cloned());
+					categories.insert(cat, list);
+				}
+				(categories, tags)
 			}
-			tags.extend(list.iter().cloned());
-			categories.insert(cat, list);
-		}
+			RawTags::Flat(tags) => (self.sort_by_kind(&tags), tags),
+		};
 		tags.sort();
 		tags.dedup();
+		// The file's details sit in `file`, `preview` and `sample` in the old
+		// answer and under `files` in the new one.
+		let (width, height, ext, md5, file_url, sample_url, preview_url) = match p.files {
+			Some(f) => {
+				let original = f.original.unwrap_or_default();
+				let sample = if f.meta.has_sample { f.sample.and_then(RawVariant::url) } else { None };
+				(original.width, original.height, f.meta.ext, f.meta.md5, original.url, sample, f.preview.and_then(RawVariant::url))
+			}
+			None => {
+				let file = p.file.unwrap_or_default();
+				let sample = p.sample.and_then(RawVariant::url);
+				(file.width, file.height, file.ext, file.md5, file.url, sample, p.preview.and_then(RawVariant::url))
+			}
+		};
+		let (score, fav_count) = match p.stats {
+			Some(st) => (st.score.total, st.fav_count),
+			None => (p.score.map_or(0, |s| s.total), p.fav_count),
+		};
 		Post {
 			site: self.id.clone(),
 			id: p.id,
 			tags,
 			categories,
 			rating: Rating::from_name(&p.rating).unwrap_or(Rating::Explicit),
-			score: p.score.total,
-			fav_count: p.fav_count,
-			width: p.file.width,
-			height: p.file.height,
-			ext: p.file.ext.unwrap_or_default(),
-			md5: p.file.md5,
-			file_url: p.file.url,
-			sample_url: p.sample.and_then(|s| s.url),
-			preview_url: p.preview.and_then(|s| s.url),
+			score,
+			fav_count,
+			width,
+			height,
+			ext: ext.unwrap_or_default(),
+			md5,
+			file_url,
+			sample_url,
+			preview_url,
 			page_url: format!("{}/posts/{}", self.base, p.id),
 			sources: p.sources,
 			created_at: p.created_at,
 		}
+	}
+
+	/// Tags by category, from what's known; tags not looked up yet count as general.
+	fn sort_by_kind(&self, tags: &[String]) -> BTreeMap<String, Vec<String>> {
+		let kinds = self.kinds.lock().unwrap_or_else(|e| e.into_inner());
+		let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+		for t in tags {
+			let kind = kinds.get(t).copied().unwrap_or(0);
+			by.entry(category_name(kind).to_string()).or_default().push(t.clone());
+		}
+		by
+	}
+
+	/// Looks these tags up (count and category), keeping each category. Up to
+	/// 100 names a request.
+	fn lookup(&self, names: &[String]) -> Result<Vec<RawTag>> {
+		let mut out = Vec::new();
+		for chunk in names.chunks(100) {
+			let joined = chunk.join(",");
+			let tags: ListOr<RawTag> = self.get("/tags.json", &[("search[name]", joined), ("limit", "320".into())])?;
+			let tags = tags.into_vec();
+			let mut kinds = self.kinds.lock().unwrap_or_else(|e| e.into_inner());
+			for t in &tags {
+				kinds.insert(t.name.clone(), t.category);
+			}
+			out.extend(tags);
+		}
+		Ok(out)
 	}
 }
 
@@ -244,21 +301,36 @@ struct RawIqdbPost {
 	source: String,
 }
 
+/// `posts.json` answers `{"posts": [...]}`, or since late 2026 a bare list.
 #[derive(Deserialize)]
-struct Posts {
-	posts: Vec<RawPost>,
+#[serde(untagged)]
+enum PostList {
+	Wrapped { posts: Vec<RawPost> },
+	Bare(Vec<RawPost>),
 }
 
+impl PostList {
+	fn into_vec(self) -> Vec<RawPost> {
+		match self {
+			PostList::Wrapped { posts } | PostList::Bare(posts) => posts,
+		}
+	}
+}
+
+/// A post in either shape: the old one (`file`, `preview`, `sample`, `score`,
+/// tags by category) or the new one (`files`, `stats`, one flat tag list).
 #[derive(Deserialize)]
 struct RawPost {
 	id: u64,
 	#[serde(default)]
 	created_at: String,
-	file: RawFile,
-	preview: Option<RawUrl>,
-	sample: Option<RawUrl>,
-	score: RawScore,
-	tags: BTreeMap<String, Vec<String>>,
+	file: Option<RawFile>,
+	files: Option<RawFiles>,
+	preview: Option<RawVariant>,
+	sample: Option<RawVariant>,
+	score: Option<RawScore>,
+	stats: Option<RawStats>,
+	tags: RawTags,
 	rating: String,
 	#[serde(default)]
 	fav_count: u64,
@@ -268,13 +340,43 @@ struct RawPost {
 	relationships: RawRelationships,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawTags {
+	ByCategory(BTreeMap<String, Vec<String>>),
+	Flat(Vec<String>),
+}
+
+#[derive(Deserialize)]
+struct RawFiles {
+	meta: RawMeta,
+	original: Option<RawFile>,
+	preview: Option<RawVariant>,
+	sample: Option<RawVariant>,
+}
+
+#[derive(Deserialize)]
+struct RawMeta {
+	md5: Option<String>,
+	ext: Option<String>,
+	#[serde(default)]
+	has_sample: bool,
+}
+
+#[derive(Deserialize)]
+struct RawStats {
+	score: RawScore,
+	#[serde(default)]
+	fav_count: u64,
+}
+
 /// Where a post sits in its family: edits and variants hang from a parent.
 #[derive(Deserialize, Default)]
 struct RawRelationships {
 	parent_id: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct RawFile {
 	#[serde(default)]
 	width: u32,
@@ -285,9 +387,19 @@ struct RawFile {
 	url: Option<String>,
 }
 
+/// A preview or sample: `url` in the old answer, `jpg` and `webp` in the new.
 #[derive(Deserialize)]
-struct RawUrl {
+struct RawVariant {
 	url: Option<String>,
+	jpg: Option<String>,
+	webp: Option<String>,
+}
+
+impl RawVariant {
+	/// JPEG first: everything decodes it.
+	fn url(self) -> Option<String> {
+		self.url.or(self.jpg).or(self.webp)
+	}
 }
 
 #[derive(Deserialize)]
@@ -365,9 +477,10 @@ impl Site for E621 {
 			Some(Cursor::Page(n)) => q.push(("page", n.to_string())),
 			None => {}
 		}
-		let raw: Posts = self.get("/posts.json", &q)?;
-		let full = raw.posts.len() >= limit;
-		let posts: Vec<Post> = raw.posts.into_iter().map(|p| self.to_post(p)).collect();
+		let raw: PostList = self.get("/posts.json", &q)?;
+		let raw = raw.into_vec();
+		let full = raw.len() >= limit;
+		let posts: Vec<Post> = raw.into_iter().map(|p| self.to_post(p)).collect();
 		let ordered = query.split_whitespace().any(|w| w.starts_with("order:"));
 		let next = match (full, ordered, cursor) {
 			(false, _, _) => None,
@@ -383,9 +496,8 @@ impl Site for E621 {
 		if names.is_empty() {
 			return Ok(HashMap::new());
 		}
-		let joined = names.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",");
-		let tags: ListOr<RawTag> = self.get("/tags.json", &[("search[name]", joined), ("limit", "320".into())])?;
-		Ok(tags.into_vec().into_iter().map(|t| (t.name, t.post_count)).collect())
+		let names: Vec<String> = names.into_iter().cloned().collect();
+		Ok(self.lookup(&names)?.into_iter().map(|t| (t.name, t.post_count)).collect())
 	}
 
 	fn aliases(&self, names: &[String]) -> Result<HashMap<String, String>> {
@@ -427,25 +539,39 @@ impl Site for E621 {
 		let mut seen = HashSet::new();
 		let mut profile = Profile::default();
 		for _ in 0..2 {
-			let raw: Posts = self.get("/posts.json", &[("tags", format!("{tag} order:random")), ("limit", "320".into())])?;
-			for p in raw.posts {
+			let raw: PostList = self.get("/posts.json", &[("tags", format!("{tag} order:random")), ("limit", "320".into())])?;
+			for p in raw.into_vec() {
 				if !seen.insert(p.id) {
 					continue;
 				}
 				profile.sampled += 1;
-				for (cat, list) in &p.tags {
-					if NOT_THINGS.contains(&cat.as_str()) {
-						continue;
+				match &p.tags {
+					RawTags::ByCategory(by) => {
+						for (cat, list) in by {
+							if NOT_THINGS.contains(&cat.as_str()) {
+								continue;
+							}
+							for t in list {
+								*profile.counts.entry(t.clone()).or_default() += 1;
+							}
+						}
 					}
-					for t in list {
-						*profile.counts.entry(t.clone()).or_default() += 1;
+					// Categories come with the counts below; who and which series are dropped then.
+					RawTags::Flat(list) => {
+						for t in list {
+							*profile.counts.entry(t.clone()).or_default() += 1;
+						}
 					}
 				}
 			}
 		}
 		let names: Vec<String> = profile.counts.iter().filter(|(_, c)| **c >= 3).map(|(t, _)| t.clone()).collect();
-		for chunk in names.chunks(100) {
-			profile.sizes.extend(self.tag_counts(chunk)?);
+		for t in self.lookup(&names)? {
+			if NOT_THINGS.contains(&category_name(t.category)) {
+				profile.counts.remove(&t.name);
+			} else {
+				profile.sizes.insert(t.name, t.post_count);
+			}
 		}
 		self.profiles.lock().unwrap().insert(tag.to_string(), profile.clone());
 		Ok(Some(profile))
@@ -458,8 +584,8 @@ impl Site for E621 {
 	/// children: edits, variants, alternate versions), then copies the picture
 	/// search finds (reposts, resizes).
 	fn other_versions(&self, post_id: u64) -> Result<Option<Vec<Post>>> {
-		let me: Posts = self.get("/posts.json", &[("tags", format!("id:{post_id}")), ("limit", "1".into())])?;
-		let root = me.posts.first().and_then(|p| p.relationships.parent_id).unwrap_or(post_id);
+		let me: PostList = self.get("/posts.json", &[("tags", format!("id:{post_id}")), ("limit", "1".into())])?;
+		let root = me.into_vec().first().and_then(|p| p.relationships.parent_id).unwrap_or(post_id);
 		let mut family = format!("~id:{root} ~parent:{root}");
 		if root != post_id {
 			family.push_str(&format!(" ~parent:{post_id}"));
@@ -486,6 +612,26 @@ impl Site for E621 {
 
 	fn only_ratings(&self) -> Option<&'static [Rating]> {
 		self.only
+	}
+
+	/// Posts from the new flat answer show every tag as general until their
+	/// categories are known; one request covers a post's tags.
+	fn categorize(&self, post: &mut Post) -> Result<()> {
+		let unknown: Vec<String> = {
+			let kinds = self.kinds.lock().unwrap_or_else(|e| e.into_inner());
+			post.tags.iter().filter(|t| !kinds.contains_key(*t)).cloned().collect()
+		};
+		if !unknown.is_empty() {
+			self.lookup(&unknown)?;
+			// Tags the site didn't return (deleted, invalid) count as general
+			// from now on, so they aren't asked about again.
+			let mut kinds = self.kinds.lock().unwrap_or_else(|e| e.into_inner());
+			for t in unknown {
+				kinds.entry(t).or_insert(0);
+			}
+		}
+		post.categories = self.sort_by_kind(&post.tags);
+		Ok(())
 	}
 
 	/// Favorites need a login, so they tell a working one from a refused one.
@@ -535,8 +681,8 @@ mod tests {
 			"tags":{"general":["solo","smile"],"species":["fox"],"character":[],"artist":["someone"]},
 			"rating":"s","fav_count":3,"sources":[]}]}"#;
 		let site = E621::e926("test").unwrap();
-		let raw: Posts = serde_json::from_str(json).unwrap();
-		let post = site.to_post(raw.posts.into_iter().next().unwrap());
+		let raw: PostList = serde_json::from_str(json).unwrap();
+		let post = site.to_post(raw.into_vec().into_iter().next().unwrap());
 		assert_eq!(post.tags, vec!["fox", "smile", "solo", "someone"]);
 		assert!(!post.categories.contains_key("character"));
 		assert_eq!(post.rating, Rating::Safe);
@@ -544,6 +690,36 @@ mod tests {
 		assert_eq!(post.key(), "e926:post/42");
 		assert_eq!(post.page_url, "https://e926.net/posts/42");
 		assert_eq!(post.sample_url, None);
+	}
+
+	/// The answer since late 2026: a bare list, files under `files`, the score
+	/// under `stats`, and one flat tag list.
+	#[test]
+	fn reads_a_post_in_the_new_shape() {
+		let json = r#"[{"id":6924820,"created_at":"2026-12-12T18:57:28.352-05:00",
+			"files":{"meta":{"md5":"4330","ext":"png","size":9118316,"duration":null,"has_sample":true},
+				"original":{"width":4096,"height":4096,"url":"https://static1.e926.net/data/43/30/4330.png"},
+				"preview":{"width":256,"height":256,"jpg":"https://static1.e926.net/data/preview/43/30/4330.jpg","webp":"https://static1.e926.net/data/preview/43/30/4330.webp"},
+				"sample":{"width":850,"height":850,"jpg":"https://static1.e926.net/data/sample/43/30/4330.jpg","webp":null}},
+			"stats":{"score":{"up":3,"down":0,"total":3},"fav_count":1,"is_favorited":false},
+			"relationships":{"parent_id":7,"children":[]},
+			"rating":"s","sources":["https://example.com/x"],"tags":["canid","anthro","rexx_x"]}]"#;
+		let site = E621::e926("test").unwrap();
+		site.kinds.lock().unwrap().insert("canid".into(), 5);
+		let raw: PostList = serde_json::from_str(json).unwrap();
+		let raw = raw.into_vec().into_iter().next().unwrap();
+		assert_eq!(raw.relationships.parent_id, Some(7));
+		let mut post = site.to_post(raw);
+		assert_eq!(post.tags, vec!["anthro", "canid", "rexx_x"]);
+		assert_eq!((post.width, post.height, post.ext.as_str(), post.score, post.fav_count), (4096, 4096, "png", 3, 1));
+		assert_eq!(post.preview_url.as_deref(), Some("https://static1.e926.net/data/preview/43/30/4330.jpg"));
+		assert_eq!(post.sample_url.as_deref(), Some("https://static1.e926.net/data/sample/43/30/4330.jpg"));
+		assert_eq!(post.categories["species"], vec!["canid"]);
+		assert_eq!(post.categories["general"], vec!["anthro", "rexx_x"]);
+		// Once every tag's category is known, categorize asks nothing and sorts them.
+		site.kinds.lock().unwrap().extend([("anthro".to_string(), 0), ("rexx_x".to_string(), 1)]);
+		site.categorize(&mut post).unwrap();
+		assert_eq!(post.categories["artist"], vec!["rexx_x"]);
 	}
 
 	#[test]

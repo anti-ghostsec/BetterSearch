@@ -107,6 +107,11 @@ fn ask(site: &dyn Site, post: &Post, tags: &[String], ratings: &[Rating]) -> Res
 
 /// Finds posts like `post` on its site, within the ratings ticked.
 pub fn find(site: &dyn Site, post: &Post, ratings: &[Rating], limit: usize) -> Result<Found> {
+	// The artist and characters lead the search, so the site is asked which
+	// tags they are when its search answer didn't say. Without it, all tags count.
+	let mut post = post.clone();
+	let _ = site.categorize(&mut post);
+	let post = &post;
 	let artists = named(post, "artist", is_artist);
 	let characters = named(post, "character", is_character);
 	let mut tries: Vec<(Vec<String>, String)> = Vec::new();

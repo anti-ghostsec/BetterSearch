@@ -126,6 +126,12 @@ pub trait Site: Send + Sync {
 		None
 	}
 
+	/// Fills in which tag is an artist, a character, a species and so on, for
+	/// sites whose search answers leave that out. Costs a request at most.
+	fn categorize(&self, _post: &mut Post) -> Result<()> {
+		Ok(())
+	}
+
 	/// Asks the site whether it accepts the login: `None` with no login set,
 	/// the account name if it does, the site's answer if not.
 	fn check_login(&self) -> Option<Result<String>> {
