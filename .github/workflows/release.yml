@@ -1,14 +1,15 @@
 name: Release
 
 # Tag a version (`git tag v0.1.0 && git push --tags`) and GitHub builds,
-# tests and attaches the binary. The tag is the version the binary reports.
+# tests and attaches the binary and the Android APK. The tag is the version
+# the binary reports.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 # A re-pushed tag cancels its own earlier build instead of racing it.
 concurrency:
@@ -18,6 +19,8 @@ concurrency:
 jobs:
   linux:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     # The sign-in window needs GTK 4.18 and WebKitGTK 2.52, newer than Ubuntu
     # LTS has; Debian 13 has both.
     container: debian:trixie
@@ -69,3 +72,101 @@ jobs:
           generate_release_notes: true
           name: ${{ github.ref_name }}
           draft: false
+
+  # Builds the Android app unsigned. It runs the project's own code and build
+  # scripts, so it gets no secrets and can't write here.
+  android:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # The APK takes its version from the desktop crate; an update installs
+      # over the last one only if that number went up with the tag.
+      - name: The tag matches the app's version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, app $version"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        with:
+          packages: platform-tools ndk;29.0.14206865
+
+      - name: Rust targets
+        run: rustup target add aarch64-linux-android x86_64-linux-android
+
+      - name: Bridge tests
+        working-directory: android/native
+        run: cargo test --locked
+
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+
+      - name: Build, unsigned
+        working-directory: android
+        run: ./gradlew assembleRelease
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  # The signing key is only ever here, where none of the project's code runs.
+  # It waits for the desktop job, which makes the release the APK is added to.
+  sign:
+    needs: [android, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      APK: bettersearch-${{ github.ref_name }}-android.apk
+      # The certificate every release is signed with. An APK signed by any
+      # other can't be installed over the one people have (they would have to
+      # uninstall, losing the vault), so nothing else is ever released.
+      CERTIFICATE: 73910d1a785229db0abeafd911f7a56434fc22038aa155ff5a00d0610ee03d2e
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned
+
+      - name: Sign
+        env:
+          KEYSTORE: ${{ secrets.BETTERSEARCH_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.BETTERSEARCH_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.BETTERSEARCH_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.BETTERSEARCH_KEY_PASSWORD }}
+        run: |
+          test -n "$KEYSTORE" || { echo "The signing secrets are not set."; exit 1; }
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$tools/zipalign" -c 4 app-release-unsigned.apk
+          trap 'rm -f "$RUNNER_TEMP/release.jks"' EXIT
+          printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.jks"
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$APK" app-release-unsigned.apk
+
+      - name: The APK is signed by the release certificate
+        run: |
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$tools/apksigner" verify --print-certs "$APK" | tee certs.txt
+          grep -q "SHA-256 digest: $CERTIFICATE\$" certs.txt
+          test "$(grep -c 'certificate DN' certs.txt)" = 1
+          sha256sum "$APK" | tee "$APK.sha256"
+
+      - name: Add it to the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "$APK" "$APK.sha256" --repo "$GITHUB_REPOSITORY" --clobber

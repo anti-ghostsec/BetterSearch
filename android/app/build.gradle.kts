@@ -4,6 +4,12 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+// One version for both apps: the desktop crate's. The code Android compares on an update
+// is made from it (0.1.18 is 118), so a newer version always installs over an older one.
+val appVersion: String = rootProject.file("../crates/app/Cargo.toml").readLines()
+    .first { it.startsWith("version = ") }.substringAfter('"').substringBefore('"')
+val appVersionCode: Int = appVersion.split('.').map { it.toInt() }.let { (major, minor, patch) -> major * 10000 + minor * 100 + patch }
+
 android {
     namespace = "app.bettersearch"
     compileSdk = 37
@@ -13,8 +19,8 @@ android {
         applicationId = "app.bettersearch"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersion
         // Phones, and x86_64 for emulators and PCs running Android.
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }

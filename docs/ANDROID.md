@@ -64,6 +64,20 @@ Release signing reads `BETTERSEARCH_STORE_FILE`, `BETTERSEARCH_STORE_PASSWORD`,
 `BETTERSEARCH_KEY_ALIAS` and `BETTERSEARCH_KEY_PASSWORD` from your user-level
 `~/.gradle/gradle.properties`, never from the repository.
 
+## Releases
+
+Each tagged release has the APK attached, next to the desktop binary, as
+`bettersearch-<tag>-android.apk`. The version is the desktop crate's, so one tag
+covers both. GitHub builds it unsigned in a job with no secrets, then signs it
+in a second job where none of the project's code runs, and refuses to publish
+unless the signature is this certificate (SHA-256):
+
+```
+73910d1a785229db0abeafd911f7a56434fc22038aa155ff5a00d0610ee03d2e
+```
+
+`apksigner verify --print-certs` on a download shows the same digest.
+
 TLS is rustls, as on the desktop, checking certificates against Android's own
 trust store through `rustls-platform-verifier`. Its small Java part comes from
 the maven repository its authors publish on GitHub, at the version

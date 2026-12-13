@@ -6,7 +6,7 @@ A desktop search for booru image sites, with proper boolean searches and **links
 cargo run --release -p bettersearch
 ```
 
-There is also an Android app built on the same engine: see [docs/ANDROID.md](docs/ANDROID.md).
+There is also an Android app built on the same engine; its APK is attached to each [release](https://github.com/anti-ghostsec/BetterSearch/releases). See [docs/ANDROID.md](docs/ANDROID.md).
 
 It starts on e926 with only Safe ticked. Other sites and ratings are in the two menus in the top bar.
 
