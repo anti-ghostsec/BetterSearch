@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.content.Intent
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -63,6 +64,24 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var history by mutableStateOf(listOf<String>())
     var saved by mutableStateOf(listOf<SavedSearch>())
     var cookies by mutableStateOf(listOf<CookieInfo>())
+
+    /** The results grid's place, kept here so it's still there after a post is closed. */
+    val grid = LazyGridState()
+    /** The post open in the pager; the grid moves to it when the pager closes. */
+    var viewing: Int? = null
+
+    /** Results a newer search replaced, newest last: the phone's Back returns to them. */
+    private class Earlier(
+        val query: String, val ran: String?, val posts: List<Post>, val queries: List<String>, val notes: List<String>,
+        val hidden: Int, val done: Boolean, val index: Int, val offset: Int,
+    )
+    private val trail = ArrayDeque<Earlier>()
+    var earlier by mutableStateOf(0)
+        private set
+    /** The search the posts on screen came from; null when they came from Find similar. */
+    private var ran: String? = null
+    /** The posts were put back by Back, so the engine has to start over to bring more. */
+    private var stale = false
 
     private var generation = 0L
     private var suggestJob: Job? = null
@@ -131,6 +150,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     fun lock() {
         generation++
         posts.clear()
+        trail.clear(); earlier = 0; ran = null; stale = false
         suggestions = emptyList()
         Images.clear()
         MemoryShareProvider.clear()
@@ -205,12 +225,17 @@ class AppState(app: Application) : AndroidViewModel(app) {
     // ---- Searching ------------------------------------------------------------------------
 
     fun search(text: String = query) {
+        if (text != ran) keepForBack()
         query = text
         // An autocomplete answer still on its way would open the list again over the results.
         suggestJob?.cancel()
         suggestions = emptyList()
         val gen = ++generation
+        ran = text
+        stale = false
         posts.clear()
+        viewing = null
+        grid.requestScrollToItem(0)
         queries = emptyList(); notes = emptyList(); searchError = null; hidden = 0
         done = false
         loading = true
@@ -237,12 +262,57 @@ class AppState(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Sets the results on screen aside before a new search replaces them. */
+    private fun keepForBack() {
+        if (posts.isEmpty()) return
+        val header = if (queries.isNotEmpty() || notes.isNotEmpty()) 1 else 0
+        val open = viewing.takeIf { screen is Screen.Post }
+        trail.addLast(Earlier(
+            query = ran ?: query, ran = ran, posts = posts.toList(), queries = queries, notes = notes, hidden = hidden, done = done,
+            index = open?.plus(header) ?: grid.firstVisibleItemIndex, offset = if (open != null) 0 else grid.firstVisibleItemScrollOffset,
+        ))
+        if (trail.size > 10) trail.removeFirst()
+        earlier = trail.size
+    }
+
+    /** Back to the results the current search replaced, where they were left. */
+    fun goBack() {
+        val e = trail.removeLastOrNull() ?: return
+        earlier = trail.size
+        generation++
+        suggestJob?.cancel()
+        suggestions = emptyList()
+        posts.clear()
+        posts.addAll(e.posts)
+        query = e.query; ran = e.ran
+        queries = e.queries; notes = e.notes; hidden = e.hidden
+        searchError = null; loading = false
+        // Find similar comes as one list; a search carries on from the engine, started again.
+        done = e.done || e.ran == null
+        stale = !done
+        viewing = null
+        grid.requestScrollToItem(e.index, e.offset)
+        screen = Screen.Search
+    }
+
     fun loadMore() {
         if (loading || done) return
         loading = true
         val gen = generation
         viewModelScope.launch {
-            try { loadPage(gen) } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            try {
+                if (stale) {
+                    // The engine moved on to a later search: start this one again. Posts
+                    // already here are skipped as they come, so the list grows from its end.
+                    val text = ran ?: return@launch
+                    val sitesJson = json.encodeToString(chosenSites)
+                    val ratingsJson = json.encodeToString(ratings)
+                    withContext(searchLane) { if (gen == generation) Native.start(text, sitesJson, ratingsJson) }
+                    if (gen != generation) return@launch
+                    stale = false
+                }
+                loadPage(gen)
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 if (gen == generation) { searchError = failMessage(e); loading = false }
             }
         }
@@ -270,7 +340,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
     /** Posts like this one, or other versions of its picture (e621 and e926). */
     fun similar(post: Post, versions: Boolean) {
         val gen = ++generation
+        keepForBack()
+        ran = null
+        stale = false
         posts.clear(); queries = emptyList(); notes = emptyList(); searchError = null; hidden = 0
+        viewing = null
+        grid.requestScrollToItem(0)
         loading = true; done = false
         screen = Screen.Search
         val postJson = json.encodeToString(post)

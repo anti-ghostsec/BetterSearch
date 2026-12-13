@@ -11,7 +11,10 @@ mod vault;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::collections::HashMap;
+use std::io::Read;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject, JString};
@@ -239,6 +242,53 @@ pub extern "system" fn Java_app_bettersearch_Native_fetch(mut env: JNIEnv, _: JC
 		let (s, u) = (text(env, &site)?, text(env, &url)?);
 		let bytes = open()?.fetch(&s, &u)?;
 		env.byte_array_from_slice(&bytes).map(|a| a.into_raw()).map_err(|e| e.to_string())
+	})
+}
+
+/// Downloads in progress, by the number `streamOpen` gave out.
+type Stream = Arc<Mutex<Box<dyn Read + Send>>>;
+static STREAMS: Mutex<Option<HashMap<i64, Stream>>> = Mutex::new(None);
+static NEXT_STREAM: AtomicI64 = AtomicI64::new(1);
+
+fn streams<T>(f: impl FnOnce(&mut HashMap<i64, Stream>) -> T) -> T {
+	f(STREAMS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
+}
+
+/// Starts a download that's read a piece at a time with `streamRead`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_bettersearch_Native_streamOpen(mut env: JNIEnv, _: JClass, site: JString, url: JString) -> jlong {
+	guard(&mut env, 0, |env| {
+		let (s, u) = (text(env, &site)?, text(env, &url)?);
+		let body = open()?.stream(&s, &u)?;
+		let id = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
+		streams(|m| m.insert(id, Arc::new(Mutex::new(body))));
+		Ok(id)
+	})
+}
+
+/// Fills `into` with what has arrived; the count, or -1 at the end.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_bettersearch_Native_streamRead(mut env: JNIEnv, _: JClass, id: jlong, into: jni::objects::JByteArray) -> jint {
+	guard(&mut env, -1, |env| {
+		let stream = streams(|m| m.get(&id).cloned()).ok_or("The download was closed.")?;
+		let len = env.get_array_length(&into).map_err(|e| e.to_string())? as usize;
+		let mut buf = vec![0u8; len];
+		let n = stream.lock().unwrap_or_else(|e| e.into_inner()).read(&mut buf).map_err(|e| format!("download stopped: {e}"))?;
+		if n == 0 {
+			return Ok(-1);
+		}
+		// SAFETY: u8 and i8 have the same layout.
+		let signed = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<i8>(), n) };
+		env.set_byte_array_region(&into, 0, signed).map_err(|e| e.to_string())?;
+		Ok(n as jint)
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_bettersearch_Native_streamClose(mut env: JNIEnv, _: JClass, id: jlong) {
+	guard(&mut env, (), |_| {
+		streams(|m| m.remove(&id));
+		Ok(())
 	})
 }
 

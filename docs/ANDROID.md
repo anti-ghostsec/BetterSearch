@@ -29,7 +29,7 @@ relations and translations that are already in the vault.
   XChaCha20-Poly1305), written to the app's no-backup folder and left out of
   Android backups and device transfers. A `vault.bin` copied from the desktop
   opens with its PIN; settings the phone doesn't use are kept as they are.
-- Thumbnails, pictures and videos stay in memory. Videos play from memory
+- Thumbnails, pictures and videos stay in memory. Videos play from memory as they download,
   through `MediaDataSource`; Share hands the other app a file served from
   memory, so nothing is written for it.
 - Screenshots are blocked while the app is open (release builds), and it saves

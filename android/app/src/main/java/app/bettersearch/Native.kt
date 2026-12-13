@@ -32,6 +32,10 @@ object Native {
     external fun categorize(post: String): String
     external fun suggest(site: String, word: String): String
     external fun fetch(site: String, url: String): ByteArray
+    /** A download read a piece at a time: open, read until -1, close. */
+    external fun streamOpen(site: String, url: String): Long
+    external fun streamRead(id: Long, into: ByteArray): Int
+    external fun streamClose(id: Long)
 
     external fun setFavorite(post: String, on: Boolean)
     external fun favoriteKeys(): String

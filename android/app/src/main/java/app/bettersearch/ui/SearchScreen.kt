@@ -24,7 +24,6 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -64,6 +63,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -218,14 +219,23 @@ fun categoryColor(c: String): Color = when (c) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Results(s: AppState) {
-    val grid = rememberLazyGridState()
+    val grid = s.grid
     var showPlan by remember { mutableStateOf(false) }
     val nearEnd by remember { derivedStateOf { (grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= s.posts.size - 18 } }
     LaunchedEffect(nearEnd, s.loading, s.done, s.posts.size) {
         if (nearEnd && !s.loading && !s.done && s.posts.isNotEmpty()) s.loadMore()
     }
-    // A new search starts at the top.
-    LaunchedEffect(s.queries) { if (s.posts.isEmpty()) grid.scrollToItem(0) }
+    // Back from a post: where the grid was, or at the post swiped to if that's now off screen.
+    LaunchedEffect(Unit) {
+        val i = s.viewing ?: return@LaunchedEffect
+        s.viewing = null
+        val key = s.posts.getOrNull(i)?.key ?: return@LaunchedEffect
+        // Not before the grid has laid itself out where it was.
+        val visible = snapshotFlow { grid.layoutInfo.visibleItemsInfo }.first { it.isNotEmpty() }
+        if (visible.none { it.key == key }) {
+            grid.scrollToItem(i + if (s.queries.isNotEmpty() || s.notes.isNotEmpty()) 1 else 0)
+        }
+    }
 
     LazyVerticalGrid(GridCells.Adaptive(110.dp), state = grid, modifier = Modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(4.dp)) {
         if (s.queries.isNotEmpty() || s.notes.isNotEmpty()) {

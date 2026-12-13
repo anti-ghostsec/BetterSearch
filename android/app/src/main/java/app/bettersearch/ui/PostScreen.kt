@@ -56,7 +56,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -79,7 +81,12 @@ import app.bettersearch.AppState
 import app.bettersearch.Images
 import app.bettersearch.Post
 import app.bettersearch.Screen
+import app.bettersearch.Native
 import java.nio.ByteBuffer
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.thread
+import kotlin.concurrent.withLock
+import kotlinx.coroutines.CompletableDeferred
 
 /** Category order in the tag list, as e621 shows them. */
 private val ORDER = listOf("artist", "copyright", "character", "species", "general", "meta", "lore", "invalid")
@@ -96,6 +103,8 @@ fun PostScreen(s: AppState, start: Int) {
     LaunchedEffect(s.message) { s.message?.let { snack.showSnackbar(it); s.message = null } }
     LaunchedEffect(pager.currentPage) {
         zoomed = false
+        // Going back lands the grid on the post that was open, not where it started.
+        s.viewing = pager.currentPage
         if (pager.currentPage >= s.posts.size - 5) s.loadMore()
     }
     // The page pads itself for the system bars.
@@ -112,7 +121,8 @@ fun PostScreen(s: AppState, start: Int) {
 private fun PostPage(s: AppState, p: Post, active: Boolean, onZoom: (Boolean) -> Unit) {
     val ctx = LocalContext.current
     LaunchedEffect(active, p.key) { if (active) s.categorize(p) }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).systemBarsPadding()) {
+    Column(Modifier.fillMaxSize().systemBarsPadding()) {
+        // Stays put while the page scrolls, so Back is always there.
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { s.screen = Screen.Search }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
             Text("${s.sites.find { it.id == p.site }?.name ?: p.site} #${p.id}", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
@@ -126,6 +136,7 @@ private fun PostPage(s: AppState, p: Post, active: Boolean, onZoom: (Boolean) ->
                 if (p.page_url.startsWith("https://")) ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(p.page_url)))
             }) { Icon(Icons.AutoMirrored.Filled.OpenInNew, "Open the site's page") }
         }
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
         Box(
             Modifier.fillMaxWidth().heightIn(min = 240.dp).background(Color.Black)
                 .then(if (p.width > 0 && p.height > 0) Modifier.aspectRatio((p.width.toFloat() / p.height).coerceIn(0.4f, 3f)) else Modifier.height(400.dp)),
@@ -149,7 +160,7 @@ private fun PostPage(s: AppState, p: Post, active: Boolean, onZoom: (Boolean) ->
                 if (p.site == "e621" || p.site == "e926") AssistChip(onClick = { s.similar(p, versions = true) }, label = { Text("Other versions") })
             }
             Spacer(Modifier.height(8.dp))
-            Text("Tap a tag to search with it, hold to leave it out.", style = MaterialTheme.typography.labelSmall)
+            Text("Tap an artist to see their posts. Tap another tag to add it to the search, hold to leave it out.", style = MaterialTheme.typography.labelSmall)
             val words = s.query.split(' ').toSet()
             val byCat = if (p.categories.isNotEmpty()) p.categories else mapOf("general" to p.tags)
             for (cat in byCat.keys.sortedBy { ORDER.indexOf(it).let { i -> if (i < 0) 99 else i } }) {
@@ -164,7 +175,11 @@ private fun PostPage(s: AppState, p: Post, active: Boolean, onZoom: (Boolean) ->
                             color = categoryColor(cat),
                             fontSize = 13.sp,
                             modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(MaterialTheme.colorScheme.surfaceVariant)
-                                .combinedClickable(onClick = { s.toggleTag(t) }, onLongClick = { s.toggleTag(t, exclude = true) })
+                                .combinedClickable(
+                                    // An artist's name is a search of its own; other tags narrow this one.
+                                    onClick = { if (cat == "artist") s.search(t) else s.toggleTag(t) },
+                                    onLongClick = { s.toggleTag(t, exclude = true) },
+                                )
                                 .padding(horizontal = 6.dp, vertical = 3.dp),
                         )
                     }
@@ -175,6 +190,7 @@ private fun PostPage(s: AppState, p: Post, active: Boolean, onZoom: (Boolean) ->
                 for (src in p.sources) Text(src, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
             }
             Spacer(Modifier.height(24.dp))
+        }
         }
     }
 }
@@ -239,39 +255,110 @@ private fun Animated(p: Post) {
     )
 }
 
-/** Plays a video from memory: it's downloaded whole and never written anywhere. */
-private class Bytes(private val b: ByteArray) : MediaDataSource() {
-    override fun getSize() = b.size.toLong()
-    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-        if (position >= b.size) return -1
-        val n = minOf(size.toLong(), b.size - position).toInt()
-        System.arraycopy(b, position.toInt(), buffer, offset, n)
-        return n
+/**
+ * A video as it downloads, held in memory and never written anywhere. The player reads
+ * what has arrived and waits for the rest, so playing starts before the file is all here.
+ */
+private class StreamSource(site: String, url: String) : MediaDataSource() {
+    private val lock = ReentrantLock()
+    private val more = lock.newCondition()
+    private var data = ByteArray(1 shl 20)
+    private var length = 0
+    private var finished = false
+    private var gone = false
+    /** Completes when the download ends: null if it all arrived, else what stopped it. */
+    val ended = CompletableDeferred<Throwable?>()
+    val done get() = lock.withLock { finished }
+
+    init {
+        thread(isDaemon = true, name = "video") {
+            var id = 0L
+            val failure = try {
+                id = Native.streamOpen(site, url)
+                val piece = ByteArray(128 * 1024)
+                while (true) {
+                    val n = Native.streamRead(id, piece)
+                    if (n < 0) break
+                    lock.withLock {
+                        if (gone) return@thread
+                        if (length + n > data.size) data = data.copyOf(maxOf(data.size * 2, length + n))
+                        System.arraycopy(piece, 0, data, length, n)
+                        length += n
+                        more.signalAll()
+                    }
+                }
+                null
+            } catch (e: Throwable) {
+                e
+            } finally {
+                if (id != 0L) runCatching { Native.streamClose(id) }
+            }
+            lock.withLock { finished = true; more.signalAll() }
+            ended.complete(failure)
+        }
     }
+
+    /** Unknown until it's all here. */
+    override fun getSize(): Long = lock.withLock { if (finished) length.toLong() else -1L }
+
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int = lock.withLock {
+        while (position >= length && !finished && !gone) more.await()
+        if (gone || position >= length) return -1
+        val n = minOf(size.toLong(), length - position).toInt()
+        System.arraycopy(data, position.toInt(), buffer, offset, n)
+        n
+    }
+
+    /** The player closes its source when released; the bytes stay for the next player. */
     override fun close() {}
+
+    fun dispose() = lock.withLock { gone = true; data = ByteArray(0); length = 0; more.signalAll() }
 }
 
 @Composable
 private fun Video(p: Post) {
     val url = p.file_url ?: p.sample_url ?: return Text("The site sent no file for this post.")
-    val result by produceState<Result<ByteArray>?>(null, url) {
-        value = runCatching { Images.bytes(p.site, url) }
+    val source = remember(url) { StreamSource(p.site, url) }
+    DisposableEffect(source) { onDispose { source.dispose() } }
+    // Bumped to start again with a new player once the whole file is here.
+    var attempt by remember(url) { mutableIntStateOf(0) }
+    var showing by remember(url) { mutableStateOf(false) }
+    var waitForAll by remember(url) { mutableStateOf(false) }
+    var failure by remember(url) { mutableStateOf<String?>(null) }
+    LaunchedEffect(source) {
+        source.ended.await()?.let { failure = "Couldn't load the video: ${it.message}" }
     }
-    val r = result
-    when {
-        r == null -> { Thumbnail(p); CircularProgressIndicator() }
-        r.isFailure -> Text("Couldn't load the video: ${r.exceptionOrNull()?.message}", color = MaterialTheme.colorScheme.error)
-        else -> VideoPlayer(r.getOrThrow())
+    // Some files keep their index at the end and can't start early: those wait for all of it.
+    LaunchedEffect(waitForAll) {
+        if (waitForAll && source.ended.await() == null) { waitForAll = false; attempt++ }
     }
+    if (failure == null && !waitForAll) key(attempt) {
+        VideoPlayer(
+            source,
+            onShowing = { showing = true },
+            onError = {
+                showing = false
+                if (source.done) failure = "This phone can't play this video. The arrow at the top opens the site's page."
+                else waitForAll = true
+            },
+        )
+    }
+    if (!showing && failure == null) {
+        Thumbnail(p)
+        CircularProgressIndicator()
+    }
+    failure?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp)) }
 }
 
 @Composable
-private fun VideoPlayer(bytes: ByteArray) {
-    val player = remember(bytes) {
+private fun VideoPlayer(source: StreamSource, onShowing: () -> Unit, onError: () -> Unit) {
+    val player = remember {
         MediaPlayer().apply {
-            setDataSource(Bytes(bytes))
+            setDataSource(source)
             isLooping = true
             setOnPreparedListener { it.start() }
+            setOnInfoListener { _, what, _ -> if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) onShowing(); false }
+            setOnErrorListener { _, _, _ -> onError(); true }
         }
     }
     DisposableEffect(player) { onDispose { player.release() } }
@@ -286,7 +373,7 @@ private fun VideoPlayer(bytes: ByteArray) {
                     override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {}
                     override fun surfaceDestroyed(h: SurfaceHolder) = runCatching { player.setDisplay(null) }.let {}
                 })
-                setOnClickListener { if (player.isPlaying) player.pause() else player.start() }
+                setOnClickListener { runCatching { if (player.isPlaying) player.pause() else player.start() } }
             }
         },
         modifier = Modifier.fillMaxSize(),

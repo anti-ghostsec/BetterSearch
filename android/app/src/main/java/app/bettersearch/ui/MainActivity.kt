@@ -40,8 +40,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             Theme {
                 val s = state
-                BackHandler(enabled = s.screen !is Screen.Lock && s.screen != Screen.Search) {
-                    s.screen = Screen.Search
+                // Back closes what's open; on the results, it returns to the search before.
+                BackHandler(enabled = s.screen !is Screen.Lock && (s.screen != Screen.Search || s.earlier > 0)) {
+                    if (s.screen == Screen.Search) s.goBack() else s.screen = Screen.Search
                 }
                 when (val sc = s.screen) {
                     Screen.Lock -> LockScreen(s)

@@ -369,6 +369,11 @@ impl Session {
 		self.site(site)?.fetch_bytes(url).map_err(err)
 	}
 
+	/// `fetch`, handed over as it arrives, so a video starts before it's all here.
+	pub fn stream(&self, site: &str, url: &str) -> Res<Box<dyn std::io::Read + Send>> {
+		self.site(site)?.fetch_stream(url).map_err(err)
+	}
+
 	pub fn set_favorite(&self, post_json: &str, on: bool) -> Res<()> {
 		let post: Post = serde_json::from_str(post_json).map_err(err)?;
 		let store = self.store();
