@@ -301,6 +301,22 @@ pub extern "system" fn Java_app_bettersearch_Native_setFavorite(mut env: JNIEnv,
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_app_bettersearch_Native_setVaulted(mut env: JNIEnv, _: JClass, post: JString, on: jboolean) {
+	guard(&mut env, (), |env| {
+		let p = text(env, &post)?;
+		open()?.set_vaulted(&p, on != 0)
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_bettersearch_Native_vaultKeys(mut env: JNIEnv, _: JClass) -> jstring {
+	guard(&mut env, std::ptr::null_mut(), |env| {
+		let out = open()?.vault_keys()?;
+		jstr(env, out)
+	})
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_bettersearch_Native_favoriteKeys(mut env: JNIEnv, _: JClass) -> jstring {
 	guard(&mut env, std::ptr::null_mut(), |env| {
 		let out = open()?.favorite_keys()?;

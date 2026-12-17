@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use bettersearch_core::store::RelationState;
 use bettersearch_core::taggraph::{ItemLink, ItemTag, LinkSuggestion};
+use bettersearch_core::offline::Media;
 use bettersearch_core::{Post, Rating, Site, Store, TagSuggestion, taste};
 use eframe::egui::{self, Color32, RichText, Sense, TextureHandle, Vec2};
 use zeroize::Zeroize;
@@ -121,6 +122,12 @@ struct Detail {
 
 enum Action {
 	ToggleFavorite(usize),
+	/// Keeps a post in the vault with its file, there offline; or takes it out.
+	ToggleVault(usize),
+	/// Keeps every ticked post in the vault, or (false) takes them out.
+	VaultTicked(bool),
+	/// What's kept in the vault, on every site.
+	ShowVault,
 	/// Pauses or plays the GIF or video in the large view.
 	TogglePlay,
 	ToggleMute,
@@ -278,6 +285,10 @@ struct App {
 	login_checks: Arc<Mutex<Vec<LoginCheck>>>,
 	/// Keys of your favorites (kept in the vault), to mark them.
 	favorites: HashSet<String>,
+	/// Keys of posts kept in the vault with their files, to mark them.
+	vaulted: HashSet<String>,
+	/// Keys on their way into the vault: downloading.
+	keeping: HashSet<String>,
 	/// The post shown large, if any; whether as the original file, and at full size.
 	viewer: Option<usize>,
 	viewer_original: bool,
@@ -322,6 +333,10 @@ impl App {
 		store.auto_links = settings.auto_links;
 		let store = Arc::new(Mutex::new(store));
 		let favorites = store.lock().unwrap().favorite_keys().unwrap_or_default();
+		let vaulted = store.lock().unwrap().vault_keys().unwrap_or_default();
+		let media = Media::beside_vault(saver.vault().path().parent().unwrap_or(std::path::Path::new(".")));
+		// Files a crash left that no row names.
+		let _ = media.sweep(&store);
 		let taste_brief = store.lock().unwrap().value("taste_brief").ok().flatten().unwrap_or_default();
 		for (host, header, ua, _) in store.lock().unwrap().cookies().unwrap_or_default() {
 			match ua.as_str() {
@@ -329,7 +344,7 @@ impl App {
 				ua => bettersearch_core::sites::set_cookie_as(&host, &header, ua),
 			}
 		}
-		let worker = Worker::spawn(ctx.clone(), store.clone());
+		let worker = Worker::spawn(ctx.clone(), store.clone(), media);
 		App {
 			sites: settings::make_sites(&settings),
 			site_form: SiteForm::default(),
@@ -394,6 +409,8 @@ impl App {
 			pin_note: None,
 			login_checks: Arc::new(Mutex::new(Vec::new())),
 			favorites,
+			vaulted,
+			keeping: HashSet::new(),
 			viewer: None,
 			viewer_original: false,
 			viewer_actual: false,
@@ -969,6 +986,22 @@ impl App {
 					});
 				}
 				Msg::Ticked(note) => self.tick_note = Some(note),
+				Msg::Kept { key, on, error } => {
+					self.keeping.remove(&key);
+					match error {
+						Some(e) => self.file_note = Some(format!("Not kept in the vault: {e}")),
+						None if on => {
+							self.vaulted.insert(key);
+							self.file_note = Some("Kept in the vault: it's here without the site now.".into());
+						}
+						None => {
+							self.vaulted.remove(&key);
+							self.file_note = Some("Taken out of the vault; its file is deleted.".into());
+						}
+					}
+					// The rows that open the file go to disk now, not at the next quiet moment.
+					self.urgent = true;
+				}
 				Msg::Image { url, image } => {
 					let tex = match image {
 						Ok(img) => Tex::Ready(ctx.load_texture(&url, img, egui::TextureOptions::LINEAR)),
@@ -1189,6 +1222,31 @@ impl App {
 						}
 						self.urgent = true;
 					}
+				}
+				Action::ToggleVault(i) => {
+					if let Some(post) = self.posts.get(i).cloned()
+						&& let Some(site) = self.site_by_id(&post.site)
+					{
+						let key = post.key();
+						let on = !self.vaulted.contains(&key);
+						if self.keeping.insert(key) {
+							self.file_note = Some(if on { format!("Keeping #{} in the vault…", post.id) } else { format!("Taking #{} out of the vault…", post.id) });
+							self.worker.keep(vec![(site, post)], on);
+						}
+					}
+				}
+				Action::VaultTicked(on) => {
+					let posts: Vec<_> = self.ticked_posts().into_iter().filter(|(_, p)| self.vaulted.contains(&p.key()) != on && !self.keeping.contains(&p.key())).collect();
+					if !posts.is_empty() {
+						self.file_note = Some(format!("{} {} {}…", if on { "Keeping" } else { "Taking out" }, posts.len(), if posts.len() == 1 { "post" } else { "posts" }));
+						self.keeping.extend(posts.iter().map(|(_, p)| p.key()));
+						self.worker.keep(posts, on);
+					}
+				}
+				Action::ShowVault => {
+					self.query = "vault:yes".into();
+					let all = self.sites.clone();
+					self.search_on(all);
 				}
 				Action::ShowFavorites => {
 					self.query = "favorited:yes".into();
@@ -1478,6 +1536,9 @@ impl App {
 				if ui.button("♥").on_hover_text("Your favorites (kept on this computer)").clicked() {
 					actions.push(Action::ShowFavorites);
 				}
+				if ui.button("Vault").on_hover_text("Posts kept with their files, sealed on this computer: here when the site isn't").clicked() {
+					actions.push(Action::ShowVault);
+				}
 				if self.settings.taste.enabled
 					&& !self.settings.show_tags
 					&& ui.button("Guide").on_hover_text("The AI guide lives in the left panel").clicked()
@@ -1668,6 +1729,9 @@ impl App {
 					if self.favorites.contains(&p.key()) {
 						painter.text(rect.left_bottom() + Vec2::new(6.0, -4.0), egui::Align2::LEFT_BOTTOM, "♥", egui::FontId::proportional(16.0), Color32::from_rgb(230, 90, 120));
 					}
+					if self.vaulted.contains(&p.key()) {
+						painter.text(rect.left_bottom() + Vec2::new(26.0, -4.0), egui::Align2::LEFT_BOTTOM, "⬇", egui::FontId::proportional(15.0), Color32::from_rgb(110, 190, 255));
+					}
 					// The tick box, top right, over the thumbnail so its clicks come first.
 					let key = p.key();
 					let ticked = self.ticked.contains(&key);
@@ -1744,6 +1808,14 @@ impl App {
 		if ui.button("Save file…").on_hover_text("The full file, not the thumbnail or sample").clicked() {
 			actions.push(Action::Save(i));
 		}
+		let kept = self.vaulted.contains(&post.key());
+		if ui
+			.button(if kept { "Remove from vault" } else { "Save in vault" })
+			.on_hover_text(if kept { "Deletes the copy kept here" } else { "Keeps the post and its file sealed on this computer, so it's here when the site isn't" })
+			.clicked()
+		{
+			actions.push(Action::ToggleVault(i));
+		}
 		if self.share_tool.is_some() && ui.button("Share").on_hover_text("Opens the share box with this file").clicked() {
 			actions.push(Action::Share(i));
 		}
@@ -1771,6 +1843,15 @@ impl App {
 				let (label, hover) = if all_favorites { ("♡ Unfavorite", "Takes them out of your favorites") } else { ("♥ Favorite", "Adds them to your favorites") };
 				if ui.button(label).on_hover_text(hover).clicked() {
 					actions.push(Action::FavoriteTicked(!all_favorites));
+				}
+				let all_kept = self.posts.iter().filter(|p| self.ticked.contains(&p.key())).all(|p| self.vaulted.contains(&p.key()));
+				let (label, hover) = if all_kept {
+					("Remove from vault", "Deletes the copies kept here")
+				} else {
+					("⬇ Save in vault", "Keeps them and their files sealed on this computer, so they're here when the site isn't")
+				};
+				if ui.button(label).on_hover_text(hover).clicked() {
+					actions.push(Action::VaultTicked(!all_kept));
 				}
 				if self.share_tool.is_some() {
 					let hover = if n == 1 {
@@ -1843,7 +1924,7 @@ impl App {
 					post.ext
 				));
 			});
-			ui.horizontal(|ui| {
+			ui.horizontal_wrapped(|ui| {
 				let fav = self.favorites.contains(&post.key());
 				let heart = RichText::new(if fav { "♥ Favorite" } else { "♡ Favorite" });
 				let heart = if fav { heart.color(Color32::from_rgb(230, 90, 120)) } else { heart };
@@ -1851,6 +1932,19 @@ impl App {
 					&& let Some(i) = self.selected
 				{
 					actions.push(Action::ToggleFavorite(i));
+				}
+				let key = post.key();
+				let (label, hover) = if self.keeping.contains(&key) {
+					("Vault…", "Working on it")
+				} else if self.vaulted.contains(&key) {
+					("⬇ In vault", "Kept with its file, here without the site. Click to take it out and delete the copy")
+				} else {
+					("Save in vault", "Keeps the post and its file sealed on this computer, so it's here when the site isn't")
+				};
+				if ui.button(label).on_hover_text(hover).clicked()
+					&& let Some(i) = self.selected
+				{
+					actions.push(Action::ToggleVault(i));
 				}
 				if ui.button("View large").on_hover_text("Or double-click it · Enter").clicked()
 					&& let Some(i) = self.selected
@@ -3281,6 +3375,43 @@ mod tests {
 		fn fetch_bytes(&self, url: &str) -> bettersearch_core::Result<Vec<u8>> {
 			Ok([b"\x89PNG\r\n\x1a\n".as_slice(), url.as_bytes()].concat())
 		}
+	}
+
+	/// Save in vault keeps a post and its file; taking it out deletes the file.
+	#[test]
+	fn the_vault_keeps_posts_with_their_files() {
+		let (mut app, ctx, dir) = app_with_posts("keepvault", 3);
+		app.sites = vec![std::sync::Arc::new(Files)];
+		let settle = |app: &mut super::App| {
+			for _ in 0..200 {
+				texts(app, &ctx, 1300.0);
+				if app.keeping.is_empty() {
+					return;
+				}
+				std::thread::sleep(std::time::Duration::from_millis(20));
+			}
+			panic!("still keeping {:?}", app.keeping);
+		};
+		app.apply(vec![super::Action::ToggleVault(1)]);
+		settle(&mut app);
+		let key = app.posts[1].key();
+		assert!(app.vaulted.contains(&key) && app.store.lock().unwrap().is_vaulted(&key).unwrap());
+		// The file and its thumbnail, sealed: no PNG to be seen in the folder.
+		let files: Vec<_> = std::fs::read_dir(dir.join("media")).unwrap().map(|e| e.unwrap().path()).collect();
+		assert_eq!(files.len(), 2);
+		assert!(files.iter().all(|f| !std::fs::read(f).unwrap().windows(3).any(|w| w == b"PNG")));
+		let media = super::Media::beside_vault(&dir);
+		assert!(media.kept(&app.store, "https://example.invalid/2.png").unwrap().starts_with(b"\x89PNG"));
+
+		// The ticked ones go in together, and out again.
+		app.apply(vec![super::Action::Tick(0), super::Action::Tick(1), super::Action::VaultTicked(true)]);
+		settle(&mut app);
+		assert_eq!(app.vaulted.len(), 2);
+		app.apply(vec![super::Action::VaultTicked(false)]);
+		settle(&mut app);
+		assert!(app.vaulted.is_empty());
+		assert_eq!(std::fs::read_dir(dir.join("media")).unwrap().count(), 0);
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 
 	/// Frames until the ticked posts' note says it's finished.

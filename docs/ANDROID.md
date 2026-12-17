@@ -15,6 +15,9 @@ window on top (`android/app`).
   e621/e926, Other versions
 - Favorites (hold a thumbnail, or ♥ on the post), saved searches and recent
   searches under **Saved**
+- **Save in vault** (the save arrow on a post): the picture or video is
+  downloaded and sealed on the phone, and the **Vault** chip shows what's kept
+  with no network at all, for when a site is down
 - Download to `Download/BetterSearch`, and Share through Android's share sheet
 - Logins for e621, e6ai, Danbooru and Gelbooru, and **Sign in** for sites behind
   a browser check
@@ -29,6 +32,10 @@ relations and translations that are already in the vault.
   XChaCha20-Poly1305), written to the app's no-backup folder and left out of
   Android backups and device transfers. A `vault.bin` copied from the desktop
   opens with its PIN; settings the phone doesn't use are kept as they are.
+- Files saved in the vault are each sealed under their own random key in a
+  `media` folder beside `vault.bin`, with the keys inside the vault; see
+  [DETAILS.md](DETAILS.md#the-vault-posts-kept-with-their-files). Copy both to
+  move a vault.
 - Thumbnails, pictures and videos stay in memory. Videos play from memory as they download,
   through `MediaDataSource`; Share hands the other app a file served from
   memory, so nothing is written for it.

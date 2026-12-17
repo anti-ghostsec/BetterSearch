@@ -39,6 +39,10 @@ object Native {
 
     external fun setFavorite(post: String, on: Boolean)
     external fun favoriteKeys(): String
+    /** Keeps a post in the vault with its file (downloads it now), or takes it out. Blocks. */
+    external fun setVaulted(post: String, on: Boolean)
+    /** {"keys": [...], "posts": n, "bytes": n} */
+    external fun vaultKeys(): String
     external fun history(limit: Int): String
     external fun clearHistory()
     external fun savedSearches(): String

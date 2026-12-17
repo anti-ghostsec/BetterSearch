@@ -109,6 +109,20 @@ impl Store {
 				id INTEGER NOT NULL,
 				at INTEGER NOT NULL
 			);
+			-- Posts kept with their files, and where each file is: see offline.rs.
+			CREATE TABLE IF NOT EXISTS vaulted (
+				key TEXT PRIMARY KEY,
+				site TEXT NOT NULL,
+				id INTEGER NOT NULL,
+				at INTEGER NOT NULL
+			);
+			CREATE TABLE IF NOT EXISTS vault_media (
+				url TEXT PRIMARY KEY,
+				post TEXT NOT NULL,
+				name TEXT NOT NULL,
+				key BLOB NOT NULL,
+				size INTEGER NOT NULL
+			);
 			CREATE TABLE IF NOT EXISTS relation_index (
 				subject TEXT NOT NULL,
 				verb TEXT NOT NULL,
@@ -229,6 +243,85 @@ impl Store {
 			.prepare_cached("SELECT p.json FROM favorites f JOIN posts p ON p.key = f.key WHERE f.site = ? ORDER BY p.id DESC")?;
 		let rows = st.query_map([site], |r| r.get::<_, String>(0))?;
 		Ok(rows.filter_map(|r| r.ok().and_then(|j| serde_json::from_str(&j).ok())).collect())
+	}
+
+	/// Marks a post as kept in the vault (keeping a copy of it, never pruned)
+	/// or not. Its files are `offline::Media`'s business; use that to keep one.
+	pub fn set_vaulted(&self, post: &Post, on: bool) -> Result<()> {
+		if on {
+			self.save_posts(std::slice::from_ref(post))?;
+			self.conn.execute(
+				"INSERT INTO vaulted (key, site, id, at) VALUES (?, ?, ?, unixepoch()) ON CONFLICT (key) DO NOTHING",
+				params![post.key(), post.site, post.id as i64],
+			)?;
+		} else {
+			self.conn.execute("DELETE FROM vaulted WHERE key = ?", [post.key()])?;
+		}
+		Ok(())
+	}
+
+	pub fn is_vaulted(&self, key: &str) -> Result<bool> {
+		Ok(self.conn.query_row("SELECT 1 FROM vaulted WHERE key = ?", [key], |_| Ok(())).optional()?.is_some())
+	}
+
+	/// Every kept post's key, to mark them in the grid.
+	pub fn vault_keys(&self) -> Result<std::collections::HashSet<String>> {
+		let mut st = self.conn.prepare_cached("SELECT key FROM vaulted")?;
+		let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+		Ok(rows.collect::<rusqlite::Result<_>>()?)
+	}
+
+	/// One site's kept posts, newest post first.
+	pub fn vault_posts(&self, site: &str) -> Result<Vec<Post>> {
+		let mut st = self.conn.prepare_cached("SELECT p.json FROM vaulted v JOIN posts p ON p.key = v.key WHERE v.site = ? ORDER BY p.id DESC")?;
+		let rows = st.query_map([site], |r| r.get::<_, String>(0))?;
+		Ok(rows.filter_map(|r| r.ok().and_then(|j| serde_json::from_str(&j).ok())).collect())
+	}
+
+	/// Posts kept and the bytes their files take.
+	pub fn vault_size(&self) -> Result<(u64, u64)> {
+		let posts: i64 = self.conn.query_row("SELECT count(*) FROM vaulted", [], |r| r.get(0))?;
+		let bytes: i64 = self.conn.query_row("SELECT coalesce(sum(size), 0) FROM vault_media", [], |r| r.get(0))?;
+		Ok((posts as u64, bytes as u64))
+	}
+
+	/// The sealed file standing in for an address, and its key.
+	pub fn vault_media(&self, url: &str) -> Result<Option<(String, Zeroizing<Vec<u8>>)>> {
+		Ok(self
+			.conn
+			.query_row("SELECT name, key FROM vault_media WHERE url = ?", [url], |r| Ok((r.get(0)?, Zeroizing::new(r.get::<_, Vec<u8>>(1)?))))
+			.optional()?)
+	}
+
+	pub fn add_vault_media(&self, url: &str, post: &str, name: &str, key: &[u8], size: u64) -> Result<()> {
+		self.conn.execute(
+			"INSERT OR REPLACE INTO vault_media (url, post, name, key, size) VALUES (?, ?, ?, ?, ?)",
+			params![url, post, name, key, size as i64],
+		)?;
+		Ok(())
+	}
+
+	/// Drops a post's file rows. Returns the files nothing names any more, for deleting.
+	pub fn forget_vault_media(&self, post: &str) -> Result<Vec<String>> {
+		let names: Vec<String> = {
+			let mut st = self.conn.prepare_cached("SELECT DISTINCT name FROM vault_media WHERE post = ?")?;
+			st.query_map([post], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+		};
+		self.conn.execute("DELETE FROM vault_media WHERE post = ?", [post])?;
+		let mut gone = Vec::new();
+		for name in names {
+			if self.conn.query_row("SELECT 1 FROM vault_media WHERE name = ?", [&name], |_| Ok(())).optional()?.is_none() {
+				gone.push(name);
+			}
+		}
+		Ok(gone)
+	}
+
+	/// Every sealed file a row names.
+	pub fn vault_media_names(&self) -> Result<std::collections::HashSet<String>> {
+		let mut st = self.conn.prepare_cached("SELECT DISTINCT name FROM vault_media")?;
+		let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+		Ok(rows.collect::<rusqlite::Result<_>>()?)
 	}
 
 	/// Borrowed browser cookies, by host, with the User-Agent they were earned
@@ -406,7 +499,8 @@ impl Store {
 			"DELETE FROM posts WHERE key NOT IN (SELECT key FROM posts ORDER BY seen_at DESC, id DESC LIMIT ?)
 			AND key NOT IN (SELECT item FROM {links})
 			AND key NOT IN (SELECT item FROM {item_tags})
-			AND key NOT IN (SELECT key FROM favorites)",
+			AND key NOT IN (SELECT key FROM favorites)
+			AND key NOT IN (SELECT key FROM vaulted)",
 		);
 		Ok(self.conn.execute(&sql, [KEEP_POSTS as i64])?)
 	}
@@ -813,7 +907,8 @@ impl Store {
 		let extra = g.visible_tags(Some(&key))?.remove(&key).unwrap_or_default();
 		let links = g.item_links(&key, &self.actor)?;
 		let favorite = self.is_favorite(&key)?;
-		Ok(PostSubject { post, extra, links, favorite })
+		let vaulted = self.is_vaulted(&key)?;
+		Ok(PostSubject { post, extra, links, favorite, vaulted })
 	}
 }
 
@@ -956,6 +1051,8 @@ pub struct PostSubject<'p> {
 	pub links: Vec<ItemLink>,
 	/// In your favorites.
 	pub favorite: bool,
+	/// Kept in the vault with its file.
+	pub vaulted: bool,
 }
 
 impl Subject for PostSubject<'_> {
@@ -978,6 +1075,11 @@ impl Subject for PostSubject<'_> {
 			"favorited" => match value {
 				"yes" | "true" | "1" => Some(self.favorite),
 				"no" | "false" | "0" => Some(!self.favorite),
+				_ => None,
+			},
+			"vault" => match value {
+				"yes" | "true" | "1" => Some(self.vaulted),
+				"no" | "false" | "0" => Some(!self.vaulted),
 				_ => None,
 			},
 			_ => None,

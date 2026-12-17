@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -40,11 +41,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -130,7 +135,30 @@ private fun PostPage(s: AppState, p: Post, active: Boolean, onZoom: (Boolean) ->
                 if (p.key in s.favorites) Icon(Icons.Default.Favorite, "Unfavorite", tint = Color(0xFFFF6B8A))
                 else Icon(Icons.Default.FavoriteBorder, "Favorite")
             }
-            IconButton(onClick = { s.download(p) }) { Icon(Icons.Default.Download, "Download") }
+            // Both ways to save: a plain file in Downloads, or sealed in the vault for when the site is down.
+            Box {
+                var saving by remember { mutableStateOf(false) }
+                val kept = p.key in s.vaulted
+                IconButton(onClick = { saving = true }) {
+                    when {
+                        p.key in s.keeping -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        kept -> Icon(Icons.Default.DownloadDone, "Saved in the vault", tint = Color(0xFF6EBEFF))
+                        else -> Icon(Icons.Default.Download, "Save")
+                    }
+                }
+                DropdownMenu(saving, { saving = false }) {
+                    DropdownMenuItem(
+                        text = { Column { Text(if (kept) "Remove from vault" else "Save in vault"); Text(if (kept) "Deletes the copy kept here" else "Encrypted, here when the site is down", style = MaterialTheme.typography.bodySmall) } },
+                        leadingIcon = { Icon(Icons.Default.Lock, null) },
+                        onClick = { saving = false; s.toggleVault(p) },
+                    )
+                    DropdownMenuItem(
+                        text = { Column { Text("Save to Downloads"); Text("A plain file other apps can open", style = MaterialTheme.typography.bodySmall) } },
+                        leadingIcon = { Icon(Icons.Default.Download, null) },
+                        onClick = { saving = false; s.download(p) },
+                    )
+                }
+            }
             IconButton(onClick = { s.share(p) { ctx.startActivity(it) } }) { Icon(Icons.Default.Share, "Share") }
             IconButton(onClick = {
                 if (p.page_url.startsWith("https://")) ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(p.page_url)))

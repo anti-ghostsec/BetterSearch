@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
 use bettersearch_core::sites::{Danbooru, E621, Gelbooru, Moebooru, Realbooru, Site, user_agent};
+use bettersearch_core::offline::Media;
 use bettersearch_core::{MultiSearch, Post, Rating, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -116,6 +117,8 @@ pub struct Session {
 	settings: Mutex<Value>,
 	sites: RwLock<Vec<Arc<dyn Site>>>,
 	search: Mutex<Option<MultiSearch>>,
+	/// The sealed files of posts kept in the vault, beside it.
+	media: Media,
 }
 
 #[derive(Serialize)]
@@ -187,10 +190,15 @@ impl Session {
 		}
 		let sites = make_sites(&settings);
 		let saved = store.changes();
+		let media = Media::beside_vault(vault.path().parent().unwrap_or(Path::new(".")));
+		let store = Mutex::new(store);
+		// Files a crash left that no row names.
+		let _ = media.sweep(&store);
 		Ok(Session {
 			vault,
 			key: Mutex::new(key),
-			store: Mutex::new(store),
+			store,
+			media,
 			saved: Mutex::new(saved),
 			settings: Mutex::new(settings),
 			sites: RwLock::new(sites),
@@ -366,12 +374,12 @@ impl Session {
 	/// An image, video or thumbnail, with the site's own client (its cookies,
 	/// its referer, https only, size-capped). Never written to disk here.
 	pub fn fetch(&self, site: &str, url: &str) -> Res<Vec<u8>> {
-		self.site(site)?.fetch_bytes(url).map_err(err)
+		self.media.fetch(&self.store, self.site(site)?.as_ref(), url).map_err(err)
 	}
 
 	/// `fetch`, handed over as it arrives, so a video starts before it's all here.
 	pub fn stream(&self, site: &str, url: &str) -> Res<Box<dyn std::io::Read + Send>> {
-		self.site(site)?.fetch_stream(url).map_err(err)
+		self.media.stream(&self.store, self.site(site)?.as_ref(), url).map_err(err)
 	}
 
 	pub fn set_favorite(&self, post_json: &str, on: bool) -> Res<()> {
@@ -381,6 +389,27 @@ impl Session {
 			store.save_posts(std::slice::from_ref(&post)).map_err(err)?;
 		}
 		store.set_favorite(&post, on).map_err(err)
+	}
+
+	/// Keeps a post in the vault with its file and thumbnail, downloaded now,
+	/// so it's there when the site isn't; or takes it out and deletes them.
+	/// The vault is written straight away: its rows are what open the files.
+	pub fn set_vaulted(&self, post_json: &str, on: bool) -> Res<()> {
+		let post: Post = serde_json::from_str(post_json).map_err(err)?;
+		if on {
+			self.media.keep(&self.store, self.site(&post.site)?.as_ref(), &post).map_err(err)?;
+		} else {
+			self.media.discard(&self.store, &post).map_err(err)?;
+		}
+		self.save().map(|_| ())
+	}
+
+	/// Keys of the posts kept in the vault, with how many there are and the bytes they take.
+	pub fn vault_keys(&self) -> Res<String> {
+		let store = self.store();
+		let keys: Vec<String> = store.vault_keys().map_err(err)?.into_iter().collect();
+		let (posts, bytes) = store.vault_size().map_err(err)?;
+		Ok(json!({ "keys": keys, "posts": posts, "bytes": bytes }).to_string())
 	}
 
 	pub fn favorite_keys(&self) -> Res<String> {
@@ -456,6 +485,8 @@ pub fn erase(dir: &Path) -> Res<()> {
 	if vault.exists() {
 		vault.erase().map_err(err)?;
 	}
+	// The files kept beside it are sealed with keys that just went.
+	Media::beside_vault(dir).erase();
 	Ok(())
 }
 
@@ -534,6 +565,14 @@ mod tests {
 		s.start("favorited:yes", &["e926".into()], &[Rating::Safe]).unwrap();
 		let page: Value = serde_json::from_str(&s.next(20).unwrap()).unwrap();
 		assert_eq!(page["posts"][0]["id"], 7);
+		// The vault starts empty; a post with no file can't be kept in it.
+		let info: Value = serde_json::from_str(&s.vault_keys().unwrap()).unwrap();
+		assert_eq!((info["posts"].as_u64(), info["bytes"].as_u64()), (Some(0), Some(0)));
+		assert!(s.set_vaulted(&post, true).unwrap_err().contains("no file"));
+		s.set_vaulted(&post, false).unwrap();
+		s.start("vault:yes", &["e926".into()], &[Rating::Safe]).unwrap();
+		let page: Value = serde_json::from_str(&s.next(20).unwrap()).unwrap();
+		assert_eq!(page["posts"].as_array().map(Vec::len), Some(0));
 		s.save_search("foxes", "fox", &["e926".into()], &[Rating::Safe]).unwrap();
 		assert!(s.saved_searches().unwrap().contains("foxes"));
 		s.close().unwrap();

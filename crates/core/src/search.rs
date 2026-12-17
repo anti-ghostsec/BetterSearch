@@ -71,6 +71,8 @@ pub struct Search {
 	pub asked: Option<AskedHere>,
 	/// `favorited:yes`: only your favorites, from the vault; the site isn't asked.
 	favorites_only: bool,
+	/// `vault:yes`: only posts kept with their files; the site isn't asked.
+	vault_only: bool,
 	streams: Vec<Stream>,
 	seen: HashSet<u64>,
 	local_done: bool,
@@ -313,7 +315,12 @@ impl Search {
 			let e = apply_aliases(&expr, &aliases);
 			site_takes_all(&e, &plan(&e, &caps, &HashMap::new()))
 		};
-		if !unknown.is_empty() && !(unknown.iter().all(|n| asked.contains(n)) && whole()) {
+		// A search of what's kept here must work with the site down, so it
+		// doesn't wait on the site for names either.
+		let kept_here = conjuncts_of(&expr).iter().any(
+			|e| matches!(e, Expr::Meta { key, value } if matches!(key.as_str(), "vault" | "favorited") && matches!(value.as_str(), "yes" | "true" | "1")),
+		);
+		if !unknown.is_empty() && !kept_here && !(unknown.iter().all(|n| asked.contains(n)) && whole()) {
 			match site.aliases(&unknown) {
 				Ok(found) => {
 					let mut s = store.lock().unwrap();
@@ -343,6 +350,13 @@ impl Search {
 			plan.local = true;
 			plan.notes.push("Your favorites, kept on this computer; the site isn't asked.".into());
 		}
+		let vault_only = conjuncts_of(&plan.filter)
+			.iter()
+			.any(|e| matches!(e, Expr::Meta { key, value } if key == "vault" && matches!(value.as_str(), "yes" | "true" | "1")));
+		if vault_only {
+			plan.local = true;
+			plan.notes.push("Posts kept in the vault with their files; the site isn't asked.".into());
+		}
 		// A search only of saved posts asks the site nothing.
 		let streams = if plan.local {
 			Vec::new()
@@ -354,6 +368,7 @@ impl Search {
 			plan,
 			asked: relation,
 			favorites_only,
+			vault_only,
 			streams,
 			seen: HashSet::new(),
 			local_done: false,
@@ -444,7 +459,7 @@ impl Search {
 	/// Searches with links also look at posts saved here: some links hold tags
 	/// of your own, which the site can't find.
 	fn wants_saved(&self) -> bool {
-		self.favorites_only || self.plan.local || self.plan.filter.any(&|e| matches!(e, Expr::Link { .. }))
+		self.favorites_only || self.vault_only || self.plan.local || self.plan.filter.any(&|e| matches!(e, Expr::Link { .. }))
 	}
 
 	pub fn done(&self) -> bool {
@@ -461,7 +476,13 @@ impl Search {
 			self.local_done = true;
 			let saved_posts = {
 				let s = store.lock().unwrap();
-				if self.favorites_only { s.favorite_posts(self.site.id())? } else { s.linked_posts(self.site.id())? }
+				if self.vault_only {
+					s.vault_posts(self.site.id())?
+				} else if self.favorites_only {
+					s.favorite_posts(self.site.id())?
+				} else {
+					s.linked_posts(self.site.id())?
+				}
 			};
 			let mut saved = Stream::new(String::new(), &self.plan.filter);
 			saved.started = true;
@@ -604,6 +625,7 @@ fn site_takes_all(expr: &Expr, plan: &Plan) -> bool {
 		// Links and favorites are checked against what's saved here, by name.
 		&& !expr.any(&|e| matches!(e, Expr::Link { .. }))
 		&& expr.meta_value("favorited").is_none()
+		&& expr.meta_value("vault").is_none()
 		&& tags_in_all(expr).iter().all(|t| plan.queries.iter().all(|q| q.split_whitespace().any(|w| w.strip_prefix('-').unwrap_or(w) == t)))
 }
 

@@ -34,6 +34,9 @@ sealed interface Screen {
 
 /** Everything the screens show, and the calls into the core behind them. */
 @OptIn(ExperimentalCoroutinesApi::class)
+/** `vault:yes` or `favorited:yes` as a word of the search. */
+private val KEPT_HERE = Regex("""(^|\s)(vault|favorited):(yes|true|1)(\s|$)""")
+
 class AppState(app: Application) : AndroidViewModel(app) {
     /** Searches run one after another; a newer one waits for the page in progress. */
     private val searchLane = Dispatchers.IO.limitedParallelism(1)
@@ -61,6 +64,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
     /** Posts the site sent without a picture, left out of the grid. */
     var hidden by mutableStateOf(0)
     var favorites by mutableStateOf(setOf<String>())
+    /** Posts kept in the vault with their files: there when the site isn't. */
+    var vaulted by mutableStateOf(setOf<String>())
+    /** Posts on their way in or out of the vault. */
+    var keeping by mutableStateOf(setOf<String>())
+    var vaultBytes by mutableStateOf(0L)
     var history by mutableStateOf(listOf<String>())
     var saved by mutableStateOf(listOf<SavedSearch>())
     var cookies by mutableStateOf(listOf<CookieInfo>())
@@ -140,8 +148,10 @@ class AppState(app: Application) : AndroidViewModel(app) {
             val h = json.decodeFromString<List<String>>(Native.history(50))
             val sv = json.decodeFromString<List<SavedSearch>>(Native.savedSearches())
             val c = json.decodeFromString<List<CookieInfo>>(Native.cookies())
+            val v = json.decodeFromString<VaultInfo>(Native.vaultKeys())
             withContext(Dispatchers.Main) {
                 favorites = f; history = h; saved = sv; cookies = c
+                vaulted = v.keys.toSet(); vaultBytes = v.bytes
             }
         }
     }
@@ -150,6 +160,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     fun lock() {
         generation++
         posts.clear()
+        vaulted = emptySet(); keeping = emptySet()
         trail.clear(); earlier = 0; ran = null; stale = false
         suggestions = emptyList()
         Images.clear()
@@ -241,7 +252,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         loading = true
         if (screen != Screen.Search) screen = Screen.Search
         rememberChoices()
-        val sitesJson = json.encodeToString(chosenSites)
+        val sitesJson = sitesFor(text)
         val ratingsJson = json.encodeToString(ratings)
         viewModelScope.launch {
             try {
@@ -295,6 +306,16 @@ class AppState(app: Application) : AndroidViewModel(app) {
         screen = Screen.Search
     }
 
+    /** Everything kept in the vault. The sites aren't asked. */
+    fun searchVault() = search("vault:yes")
+
+    /**
+     * The sites a search runs on: the ticked ones, or every site when it only looks at what's
+     * kept here (favorites, the vault), where which sites are ticked shouldn't hide anything.
+     */
+    private fun sitesFor(text: String): String =
+        json.encodeToString(if (KEPT_HERE.containsMatchIn(text)) sites.map { it.id } else chosenSites)
+
     fun loadMore() {
         if (loading || done) return
         loading = true
@@ -305,7 +326,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     // The engine moved on to a later search: start this one again. Posts
                     // already here are skipped as they come, so the list grows from its end.
                     val text = ran ?: return@launch
-                    val sitesJson = json.encodeToString(chosenSites)
+                    val sitesJson = sitesFor(text)
                     val ratingsJson = json.encodeToString(ratings)
                     withContext(searchLane) { if (gen == generation) Native.start(text, sitesJson, ratingsJson) }
                     if (gen != generation) return@launch
@@ -417,6 +438,31 @@ class AppState(app: Application) : AndroidViewModel(app) {
             try { withContext(io) { Native.setFavorite(json.encodeToString(post), on) } } catch (e: Exception) {
                 favorites = if (on) favorites - post.key else favorites + post.key
                 message = failMessage(e)
+            }
+        }
+    }
+
+    /**
+     * Keeps a post in the vault with its file and thumbnail, downloaded now and sealed, so
+     * it's there when the site isn't; or takes it out and deletes them.
+     */
+    fun toggleVault(post: Post) {
+        if (post.key in keeping) return
+        val on = post.key !in vaulted
+        keeping = keeping + post.key
+        message = if (on) "Saving #${post.id} in the vault…" else null
+        viewModelScope.launch {
+            message = try {
+                val info = withContext(io) {
+                    Native.setVaulted(json.encodeToString(post), on)
+                    json.decodeFromString<VaultInfo>(Native.vaultKeys())
+                }
+                vaulted = info.keys.toSet(); vaultBytes = info.bytes
+                if (on) "#${post.id} is in the vault: it's here without the site now." else "#${post.id} is out of the vault; its file is deleted."
+            } catch (e: Exception) {
+                "Not saved in the vault: ${failMessage(e)}"
+            } finally {
+                keeping = keeping - post.key
             }
         }
     }

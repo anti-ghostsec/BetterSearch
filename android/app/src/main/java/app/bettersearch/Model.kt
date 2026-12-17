@@ -57,6 +57,10 @@ data class Suggestion(val name: String, val category: String = "", val count: Lo
 @Serializable
 data class SavedSearch(val id: Long, val name: String, val query: String, val sites: List<String>, val ratings: List<Rating>)
 
+/** What's kept in the vault with its files. */
+@Serializable
+data class VaultInfo(val keys: List<String> = emptyList(), val posts: Long = 0, val bytes: Long = 0)
+
 @Serializable
 data class CookieInfo(val host: String, val at: Long)
 

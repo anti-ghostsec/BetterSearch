@@ -32,7 +32,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -150,6 +152,8 @@ private fun TopBar(s: AppState) {
                     FilterChip(selected = r in s.ratings, onClick = { s.toggleRating(r) }, label = { Text(r.label) })
                 }
                 AssistChip(onClick = { s.search("favorited:yes") }, label = { Text("Favorites") }, leadingIcon = { Icon(Icons.Default.Favorite, null, Modifier.size(16.dp)) })
+                // What's kept with its files: works with no network and when a site is down.
+                AssistChip(onClick = { s.searchVault() }, label = { Text("Vault") }, leadingIcon = { Icon(Icons.Default.Lock, null, Modifier.size(16.dp)) })
                 Box {
                     AssistChip(onClick = { savedOpen = true }, label = { Text("Saved") }, leadingIcon = { Icon(Icons.Default.Bookmark, null, Modifier.size(16.dp)) })
                     DropdownMenu(savedOpen, { savedOpen = false }) {
@@ -255,13 +259,15 @@ private fun Results(s: AppState) {
             }
         }
         itemsIndexed(s.posts, key = { _, p -> p.key }) { i, p ->
-            Thumb(p, p.key in s.favorites, Modifier.combinedClickable(onClick = { s.screen = Screen.Post(i) }, onLongClick = { s.toggleFavorite(p) }))
+            Thumb(p, p.key in s.favorites, p.key in s.vaulted, Modifier.combinedClickable(onClick = { s.screen = Screen.Post(i) }, onLongClick = { s.toggleFavorite(p) }))
         }
         item(span = { GridItemSpan(maxLineSpan) }) {
             Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
                 when {
                     s.searchError != null -> Text(s.searchError!!, color = MaterialTheme.colorScheme.error)
                     s.loading -> CircularProgressIndicator()
+                    s.done && s.posts.isEmpty() && s.query.trim() == "vault:yes" ->
+                        Text("Nothing in the vault yet. Open a post, tap the save arrow and pick Save in vault: it's then here without the site.")
                     s.done && s.posts.isEmpty() -> Text("Nothing found." + hiddenNote(s))
                     s.done -> Text("That's all: ${s.posts.size} posts." + hiddenNote(s), style = MaterialTheme.typography.bodySmall)
                     else -> Spacer(Modifier.size(1.dp))
@@ -275,7 +281,7 @@ private fun hiddenNote(s: AppState) =
     if (s.hidden > 0) " ${s.hidden} more came without a picture (a login shows them, or turn them on in Settings)." else ""
 
 @Composable
-private fun Thumb(p: Post, favorite: Boolean, modifier: Modifier) {
+private fun Thumb(p: Post, favorite: Boolean, kept: Boolean, modifier: Modifier) {
     val url = p.preview_url ?: p.sample_url
     val bmp by produceState(url?.let { Images.cached(it) }, url) {
         if (value == null && url != null) value = Images.load(p.site, url, 360)
@@ -287,7 +293,10 @@ private fun Thumb(p: Post, favorite: Boolean, modifier: Modifier) {
             if (p.isAnimated) Badge(if (p.isVideo) p.ext.uppercase() else "GIF", Icons.Default.PlayArrow)
             if (p.rating != Rating.Safe) Badge(p.rating.label.take(1), null)
         }
-        if (favorite) Icon(Icons.Default.Favorite, "Favorite", tint = Color(0xFFFF6B8A), modifier = Modifier.align(Alignment.TopEnd).padding(3.dp).size(16.dp))
+        Row(Modifier.align(Alignment.TopEnd).padding(3.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            if (kept) Icon(Icons.Default.DownloadDone, "In the vault", tint = Color(0xFF6EBEFF), modifier = Modifier.size(16.dp))
+            if (favorite) Icon(Icons.Default.Favorite, "Favorite", tint = Color(0xFFFF6B8A), modifier = Modifier.size(16.dp))
+        }
     }
 }
 

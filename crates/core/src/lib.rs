@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod multi;
+pub mod offline;
 mod plan;
 pub mod learn;
 pub mod similar;

@@ -90,6 +90,11 @@ fun SettingsScreen(s: AppState) {
             }
         }
 
+        Section("Vault")
+        Text(
+            "${s.vaulted.size} posts kept with their files, ${"%.1f".format(s.vaultBytes / 1048576.0)} MB. Save in vault (the save arrow on a post) downloads the picture or video and seals it on this phone, each file under its own key held in the vault. They're under Vault on the search screen, with no network needed.",
+            style = MaterialTheme.typography.bodySmall,
+        )
         Section("Privacy")
         Text(
             "Everything the app keeps is in one file encrypted with your PIN (Argon2id, XChaCha20-Poly1305), the same format as the desktop app's vault. Pictures stay in memory. Screenshots are blocked while it's open, and it locks itself after 5 minutes in the background.",

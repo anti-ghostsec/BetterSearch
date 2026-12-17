@@ -133,6 +133,7 @@ the site as referer.
 | `@animal` | any tag in your group `animal` |
 | `-@fat` | none of the tags in your group `fat` (sent to the site as `-a -b …`) |
 | `favorited:yes` | your favorites (kept on this computer) |
+| `vault:yes` | posts kept with their files, there without the site |
 | `rabbit eat relation` | rabbits eating what the relation index says rabbits eat |
 | `@animal eat relation` | each animal in the group eating its own things |
 
@@ -234,6 +235,29 @@ favorites: in the encrypted vault, no account needed, with a copy of the post
 so it's there offline. ♥ next to Search shows them from every site;
 `favorited:yes fox` searches within them and `favorited:no` leaves them out.
 The site is never told.
+
+## The vault: posts kept with their files
+
+A favorite keeps what a post says; its picture still comes from the site. When
+the site is down, or you're offline, **Save in vault** is what keeps the
+picture or video too. It's next to Save file in a post's right-click menu, in
+the post panel, and on the bar for ticked posts. The file and its thumbnail
+are downloaded then and sealed on this computer.
+
+**Vault** next to ♥ shows them from every site, with no request to any site:
+`vault:yes fox` searches within them, `vault:no` leaves them out. A kept post
+carries a blue ⬇ in the grid. Anywhere the app would fetch a kept file (the
+grid, the panel, View large, Save file, the local API) it opens the sealed
+copy instead, so a kept post looks the same with the network gone. Remove
+from vault deletes the copy.
+
+The files aren't inside `vault.bin`, which is rewritten whole on every save.
+Each is its own file in the `media` folder beside it, sealed with
+XChaCha20-Poly1305 under a random key made for that one file, and named with
+random letters. The keys, names and the addresses they stand in for are rows
+in the vault, so without the PIN the folder says nothing about what's in it,
+and a new PIN re-seals nothing. To move a vault to another device, copy
+`vault.bin` and `media` together. Erasing the vault deletes the folder.
 
 ## The tags panel
 
@@ -409,6 +433,7 @@ crates/core   bettersearch-core: no GUI, reusable
                 favorites, saved searches, the relation index
   learn.rs      learns relations from how tags appear together
   similar.rs    posts sharing a post's most telling tags
+  offline.rs    posts kept with their files: the sealed media folder
 crates/app    bettersearch: the egui window
   lock.rs       PIN screen and the saver
   vault.rs      the encrypted file (Argon2id + XChaCha20-Poly1305)

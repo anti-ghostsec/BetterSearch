@@ -10,6 +10,7 @@ use bettersearch_core::search::AskedHere;
 
 use crate::media::{self, Video};
 use crate::share;
+use bettersearch_core::offline::Media;
 use bettersearch_core::{MultiSearch, Post, Rating, Site, Store, TagSuggestion};
 use eframe::egui::{self, ColorImage};
 
@@ -46,6 +47,8 @@ pub enum Msg {
 	Saved { site: String, id: u64, path: String, error: Option<String> },
 	/// How downloading or sharing the ticked posts is going, or how it went.
 	Ticked(String),
+	/// A post went into the vault with its file (`on`) or came out, or why not.
+	Kept { key: String, on: bool, error: Option<String> },
 }
 
 pub struct Worker {
@@ -59,10 +62,13 @@ pub struct Worker {
 	/// The GIF or video the window is waiting for, if any. A download for
 	/// anything else stops instead of filling memory nobody will look at.
 	wanted: Arc<Mutex<String>>,
+	/// Files kept in the vault are read from it, not asked of the site.
+	store: Arc<Mutex<Store>>,
+	media: Media,
 }
 
 impl Worker {
-	pub fn spawn(ctx: egui::Context, store: Arc<Mutex<Store>>) -> Worker {
+	pub fn spawn(ctx: egui::Context, store: Arc<Mutex<Store>>, media: Media) -> Worker {
 		let (msg_tx, msgs) = channel();
 		let send = {
 			let ctx = ctx.clone();
@@ -74,7 +80,7 @@ impl Worker {
 
 		let (jobs, job_rx) = channel::<Job>();
 		{
-			let (tx, send) = (msg_tx.clone(), send.clone());
+			let (tx, send, store) = (msg_tx.clone(), send.clone(), store.clone());
 			std::thread::spawn(move || search_thread(job_rx, store, |m| send(&tx, m)));
 		}
 
@@ -99,17 +105,18 @@ impl Worker {
 		let image_rx = Arc::new(Mutex::new(image_rx));
 		for _ in 0..THUMB_THREADS {
 			let (rx, tx, send) = (image_rx.clone(), msg_tx.clone(), send.clone());
+			let (store, media) = (store.clone(), media.clone());
 			std::thread::spawn(move || {
 				loop {
 					let next = rx.lock().unwrap().recv();
 					let Ok((site, url)) = next else { break };
-					let image = site.fetch_bytes(&url).map_err(|e| e.to_string()).and_then(|bytes| decode(&bytes));
+					let image = media.fetch(&store, site.as_ref(), &url).map_err(|e| e.to_string()).and_then(|bytes| decode(&bytes));
 					send(&tx, Msg::Image { url, image });
 				}
 			});
 		}
 
-		Worker { jobs, suggest, images, msgs, tx: msg_tx, ctx, wanted: Arc::default() }
+		Worker { jobs, suggest, images, msgs, tx: msg_tx, ctx, wanted: Arc::default(), store, media }
 	}
 
 	pub fn send(&self, job: Job) {
@@ -177,11 +184,12 @@ impl Worker {
 	/// Fetches the post's real file (never the thumbnail) and writes it to `dir`.
 	pub fn save(&self, site: Arc<dyn Site>, post: Post, dest: std::path::PathBuf) {
 		let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+		let (store, media) = (self.store.clone(), self.media.clone());
 		std::thread::spawn(move || {
 			let (site_id, id) = (post.site.clone(), post.id);
 			let mut path = String::new();
 			let mut error = None;
-			match fetch_file(site.as_ref(), &post) {
+			match fetch_file(&media, &store, site.as_ref(), &post) {
 				Err(e) => error = Some(e),
 				Ok(bytes) => match std::fs::write(&dest, &bytes) {
 					Ok(()) => path = dest.display().to_string(),
@@ -197,6 +205,7 @@ impl Worker {
 	/// name; with a share tool, then offered to the share box all together.
 	pub fn download(&self, posts: Vec<(Arc<dyn Site>, Post)>, dir: PathBuf, share: Option<PathBuf>) {
 		let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+		let (store, media) = (self.store.clone(), self.media.clone());
 		std::thread::spawn(move || {
 			let say = |m: String| {
 				let _ = tx.send(Msg::Ticked(m));
@@ -210,7 +219,7 @@ impl Worker {
 			let (mut paths, mut failed) = (Vec::new(), Vec::new());
 			for (k, (site, post)) in posts.into_iter().enumerate() {
 				say(format!("Saving {} of {n}…", k + 1));
-				let written = fetch_file(site.as_ref(), &post).and_then(|bytes| {
+				let written = fetch_file(&media, &store, site.as_ref(), &post).and_then(|bytes| {
 					let path = dir.join(share::file_name(&post, Some(&bytes)));
 					std::fs::write(&path, &bytes).map(|()| path).map_err(|e| e.to_string())
 				});
@@ -239,12 +248,13 @@ impl Worker {
 	/// One post's file, fetched into memory and handed to the share box.
 	pub fn share(&self, site: Arc<dyn Site>, post: Post, tool: PathBuf) {
 		let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+		let (store, media) = (self.store.clone(), self.media.clone());
 		std::thread::spawn(move || {
 			let say = |m: String| {
 				let _ = tx.send(Msg::Ticked(m));
 				ctx.request_repaint();
 			};
-			let note = match fetch_file(site.as_ref(), &post) {
+			let note = match fetch_file(&media, &store, site.as_ref(), &post) {
 				Ok(bytes) => {
 					let name = share::file_name(&post, Some(&bytes));
 					match share::bytes(&tool, &name, bytes) {
@@ -255,6 +265,21 @@ impl Worker {
 				Err(e) => format!("Couldn't fetch #{}: {e}.", post.id),
 			};
 			say(note);
+		});
+	}
+
+	/// Keeps each post in the vault with its file and thumbnail, downloaded
+	/// now, so it's there when the site isn't; or (`on` false) takes them out
+	/// and deletes the files. One `Kept` comes back per post.
+	pub fn keep(&self, posts: Vec<(Arc<dyn Site>, Post)>, on: bool) {
+		let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+		let (store, media) = (self.store.clone(), self.media.clone());
+		std::thread::spawn(move || {
+			for (site, post) in posts {
+				let done = if on { media.keep(&store, site.as_ref(), &post).map(|_| ()) } else { media.discard(&store, &post) };
+				let _ = tx.send(Msg::Kept { key: post.key(), on, error: done.err().map(|e| format!("{} #{}: {e}", post.site, post.id)) });
+				ctx.request_repaint();
+			}
 		});
 	}
 
@@ -269,14 +294,15 @@ impl Worker {
 	pub fn media(&self, site: Arc<dyn Site>, url: String, video: bool) {
 		self.want_media(Some(&url));
 		let (tx, ctx, wanted) = (self.tx.clone(), self.ctx.clone(), self.wanted.clone());
+		let (store, media) = (self.store.clone(), self.media.clone());
 		std::thread::spawn(move || {
 			let keep = || *wanted.lock().unwrap_or_else(|e| e.into_inner()) == url;
 			// A video starts once its first part is in; the rest follows.
 			let msg = if video {
-				let video = site.fetch_stream(&url).map_err(|e| e.to_string()).and_then(|from| Video::stream_while(from, &keep));
+				let video = media.stream(&store, site.as_ref(), &url).map_err(|e| e.to_string()).and_then(|from| Video::stream_while(from, &keep));
 				Msg::Video { url: url.clone(), video: video.map(Box::new) }
 			} else {
-				let bytes = site.fetch_stream(&url).map_err(|e| e.to_string()).and_then(|from| read_while(from, &keep));
+				let bytes = media.stream(&store, site.as_ref(), &url).map_err(|e| e.to_string()).and_then(|from| read_while(from, &keep));
 				Msg::Animation { url: url.clone(), frames: bytes.and_then(|b| media::decode_animation(&b)) }
 			};
 			let _ = tx.send(msg);
@@ -437,10 +463,11 @@ fn similar(site: &dyn Site, post: &Post, ratings: &[Rating], versions: bool, sto
 	}
 }
 
-/// The post's real file, or the biggest version the site sent.
-fn fetch_file(site: &dyn Site, post: &Post) -> Result<Vec<u8>, String> {
+/// The post's real file, or the biggest version the site sent. From the vault
+/// when it's kept there.
+fn fetch_file(media: &Media, store: &Mutex<Store>, site: &dyn Site, post: &Post) -> Result<Vec<u8>, String> {
 	let url = post.file_url.as_ref().or(post.sample_url.as_ref()).or(post.preview_url.as_ref()).ok_or("the site sent no file for this post")?;
-	site.fetch_bytes(url).map_err(|e| e.to_string())
+	media.fetch(store, site, url).map_err(|e| e.to_string())
 }
 
 fn decode(bytes: &[u8]) -> Result<ColorImage, String> {

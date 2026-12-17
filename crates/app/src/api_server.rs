@@ -33,6 +33,8 @@ pub struct Logged {
 pub struct Live {
 	store: Arc<Mutex<Store>>,
 	cache: Mutex<Cache>,
+	/// Files kept in the vault are served from it.
+	media: bettersearch_core::offline::Media,
 }
 
 impl Live {
@@ -101,7 +103,7 @@ impl Backend for Live {
 		let Some(url) = url else { return Ok(Some(File { content_type: "text/plain".into(), bytes: Vec::new() })) };
 		let site = settings::make_sites(&self.settings()).into_iter().find(|s| s.id() == site);
 		let Some(site) = site else { return Err("unknown site".into()) };
-		let bytes = site.fetch_bytes(&url).map_err(|e| e.to_string())?;
+		let bytes = self.media.fetch(&self.store, site.as_ref(), &url).map_err(|e| e.to_string())?;
 		let kind = sniff(&bytes).to_string();
 		self.cache.lock().unwrap_or_else(|e| e.into_inner()).put(&cache_key, bytes.clone());
 		Ok(Some(File { content_type: kind, bytes }))
@@ -176,7 +178,7 @@ impl Server {
 		listener.set_nonblocking(false)?;
 		let addr = listener.local_addr()?;
 
-		let backend = Arc::new(Live { store, cache: Mutex::new(Cache::new(crate::cache::CAP)) });
+		let backend = Arc::new(Live { store, cache: Mutex::new(Cache::new(crate::cache::CAP)), media: bettersearch_core::offline::Media::beside_vault(&dir) });
 		let stop = Arc::new(AtomicBool::new(false));
 		let live = Arc::new(AtomicUsize::new(0));
 		let log = Arc::new(Mutex::new(VecDeque::new()));

@@ -36,11 +36,12 @@ pub const META_KEYS: &[&str] = &[
 ];
 
 /// Metatags we can check on a post ourselves. The rest only work when sent to the site.
-pub const LOCAL_META_KEYS: &[&str] = &["rating", "score", "id", "favcount", "width", "height", "type", "md5", "order", "favorited"];
+pub const LOCAL_META_KEYS: &[&str] = &["rating", "score", "id", "favcount", "width", "height", "type", "md5", "order", "favorited", "vault"];
 
 /// Metatags only this app knows (never sent to a site): `favorited:yes` is
-/// your own favorites, kept in the vault.
-pub const APP_META_KEYS: &[&str] = &["favorited"];
+/// your own favorites, and `vault:yes` the posts kept in the vault with their
+/// files, there without the site.
+pub const APP_META_KEYS: &[&str] = &["favorited", "vault"];
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {

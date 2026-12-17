@@ -276,6 +276,10 @@ impl Root {
 		});
 		if erase {
 			s.error = self.vault.erase().err().map(|e| e.to_string());
+			// The files kept beside it are sealed with keys that just went.
+			if let Some(dir) = self.vault.path().parent() {
+				bettersearch_core::offline::Media::beside_vault(dir).erase();
+			}
 			s.erase.clear();
 			return;
 		}
